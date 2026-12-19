@@ -28,6 +28,10 @@ By default, **Subagents** uses Inkling 2 Small and **Full** uses Kimi K3.1 Pro. 
 
 Use `/ollama model MODEL` to select a model by name. Open settings with `/ollama` or **…** in the bar.
 
+Each chat remembers its mode, model, effort and Ollama address from the first turn. Changing the mode, model or effort also sets the defaults for new chats. Changing **Advanced → Ollama address** affects only the current chat. New chats use the address saved by earlier versions, then `OLLAMA_HOST`, then localhost.
+
+Switching providers or servers within a chat can send earlier messages and tool results to the new destination. Start a fresh chat to keep that history separate.
+
 ## Uninstall
 
 ```sh

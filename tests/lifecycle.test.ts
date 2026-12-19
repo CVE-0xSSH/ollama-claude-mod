@@ -31,7 +31,7 @@ function desktop() {
 
 const chosen = { ...initial, enabled: true, mode: 'subagent' as const, model: 'second', subagentEffort: 'high' as const }
 
-test('Desktop saves only explicit choices and a CLI resume follows that mapping', async () => {
+test('reading settings is side-effect free and a CLI resume follows the Desktop mapping', async () => {
   const f = desktop()
   const $ = f.engine
   expect(await getPreferences($)).toEqual(initial)
@@ -52,6 +52,34 @@ test('Desktop saves only explicit choices and a CLI resume follows that mapping'
   await savePreferences($, await preferenceOwner($, 'cli-before-clear'), { enabled: false })
   f.move('cli-new-process')
   expect(await getPreferences($)).toEqual({ ...chosen, enabled: false })
+})
+
+test('the first turn keeps the starting defaults and origin through Desktop clear and CLI resume', async () => {
+  const f = desktop()
+  const $ = f.engine
+  const endpoint = 'https://first.example'
+  f.values.set('connection-v1', endpoint)
+  f.values.set('preference-defaults-v1', { version: 2, value: chosen })
+  expect((await getChat($)).preferences).toEqual(chosen)
+  expect(f.writes).toEqual([])
+
+  // Another chat changes defaults while this one is open but still idle.
+  const newer = { ...chosen, mode: 'full' as const, model: 'other' }
+  await savePreferences($, 'other', newer)
+  f.values.set('connection-v1', 'https://second.example')
+  expect(await getChat($, 'pin')).toMatchObject({ preferences: chosen, endpoint })
+  const writes = [...f.writes]
+  await getChat($, 'pin')
+  expect(f.writes).toEqual(writes)
+
+  f.move('another-chat', HOST_B)
+  expect(await getChat($)).toMatchObject({ preferences: newer, endpoint: 'https://second.example' })
+  f.move('after-clear')
+  expect(await getChat($, 'pin')).toMatchObject({ preferences: chosen, endpoint })
+  for (const id of ['cli-before-clear', 'after-clear']) {
+    f.move(id, '', 'cli')
+    expect(await getChat($)).toMatchObject({ preferences: chosen, endpoint })
+  }
 })
 
 test('a stale callback owner is never attached to the currently open Desktop chat', async () => {

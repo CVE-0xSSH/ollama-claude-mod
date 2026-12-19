@@ -1,9 +1,9 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { route } from './settings'
+import { pinChat, route } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
-import { getConnection, OllamaConnectionError, saveConnection, showModel } from './ollama'
+import { getConnection, OllamaConnectionError, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
-import { atEndpoint, endChat, getChat, notice, prepareBranch, readView, saveChat, updateView } from './runtime'
+import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, readView, saveChat, updateView } from './runtime'
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
@@ -38,8 +38,8 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
   const version = ++refreshVersion
   if (starting) refreshedSession = owner
   try {
-    if (starting) await getChat($)
-    const connection = await getConnection($)
+    const chat = await getChat($)
+    const connection = await getConnection($, chat.endpoint)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {
       const state = atEndpoint(current, connection.base)
@@ -54,8 +54,7 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
         { ...state, models: pickerRows(state, models), connectionIssue, notice: reason === 'endpoint' ? '' : state.notice })
     }
     if (reason !== 'picker' && version === refreshVersion) {
-      await refreshConfiguredWindow($, { owner, connection, inspect: reason === 'endpoint',
-        preferences: (await getChat($, 'cached')).preferences })
+      await refreshConfiguredWindow($, { owner, connection, inspect: reason === 'endpoint', chat: await getChat($, 'cached') })
     }
   } catch (error) {
     if (version !== refreshVersion || await $.session.id() !== owner) return
@@ -69,10 +68,11 @@ async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | '
   // setOpenMenu refreshes it when the user expands Model, before any search.
   if (view === 'desktop' || view === 'model') void refresh($, 'picker').catch(() => undefined)
   // Subagents waits until settings open to look up the selected model's effort options.
-  const { owner, preferences, modelWindow, endpoint, route: { mode, model } } = await getChat($, 'cached')
+  const chat = await getChat($, 'cached')
+  const { owner, modelWindow, endpoint, route: { mode, model } } = chat
   if (mode === 'subagent' &&
       (modelWindow?.model !== model || modelWindow.endpoint !== endpoint)) {
-    void refreshConfiguredWindow($, { owner, preferences, inspect: true }).catch(() => undefined)
+    void refreshConfiguredWindow($, { owner, chat, inspect: true }).catch(() => undefined)
   }
 }
 
@@ -81,14 +81,14 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   const id = chat.owner
   if (owner !== undefined && owner !== id) return chat
   const selection = patch.model ? ++selectionVersion : undefined
-  const connection = patch.model ? await getConnection($) : undefined
+  const connection = patch.model ? await getConnection($, chat.endpoint) : undefined
   const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
   if (id !== await $.session.id() || selection && selection !== selectionVersion) return getChat($, 'cached')
   if (prepared?.info instanceof Error) throw prepared.info
-  const saved = await saveChat($, id, patch, chat.preferences)
+  const saved = await saveChat($, id, patch, chat)
   if (('enabled' in patch || patch.model) && id === await $.session.id()) {
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
-    void refreshConfiguredWindow($, { owner: id, preferences: saved.preferences, connection, prepared, inspect }).catch(() => undefined)
+    void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
   }
   return saved
 }
@@ -103,18 +103,25 @@ async function change($: EngineInterface, patch: Partial<Preferences>, owner: st
   }
 }
 
-async function endpoint($: EngineInterface, value: string): Promise<void> {
+async function endpoint($: EngineInterface, value: string, id: string): Promise<void> {
+  if (await $.session.id() !== id) return
   try {
-    await saveConnection($, value)
+    const base = connectionAddress(value)
+    const chat = await getChat($, 'cached')
+    if (chat.owner !== id) return
+    const owner = await preferenceOwner($, id, true)
+    if (await $.session.id() !== id) return
+    await pinChat($, owner, chat.preferences, base, true)
+    if (await $.session.id() !== id) return
     selectionVersion++
     await refresh($, 'endpoint')
-  } catch (error) { await notice($, message(error)) }
+  } catch (error) { if (await $.session.id() === id) await notice($, message(error)) }
 }
 
 async function contextLimit($: EngineInterface, value: string, owner: string, base: string, model: string): Promise<void> {
   if (await $.session.id() !== owner) return
   try {
-    const connection = await getConnection($)
+    const connection = await getConnection($, (await getChat($)).endpoint)
     if (connection.base !== base || await $.session.id() !== owner) return
     const saved = await saveModelWindow($, connection, model, value)
     if (await $.session.id() === owner) await refreshConfiguredWindow($, { owner, prepared: { window: saved } })
@@ -215,7 +222,7 @@ export const register: Register = on => {
     const { main } = chat.route
     // Validate new uploads before the host merges them with earlier images.
     if (main && e.attachments?.some(item => item.type === 'image')) {
-      const model = await getConnection($).then(connection => showModel($, connection, main)).catch(() => undefined)
+      const model = await getConnection($, chat.endpoint).then(connection => showModel($, connection, main)).catch(() => undefined)
       if (model?.vision === false) return { drop: 'Choose a model with vision support to send an image.' }
     }
     const result = await next(e)
@@ -257,7 +264,7 @@ export const register: Register = on => {
         if (openingModel) void refresh($, 'picker').catch(() => undefined)
         if (openMenu?.key === 'advanced') await refreshConfiguredWindow($, { owner, inspect: true }).catch(() => undefined)
       },
-      setEndpoint: value => endpoint($, value),
+      setEndpoint: value => endpoint($, value, owner),
       setContext: value => contextLimit($, value, owner, state.endpoint, state.route.model),
     })
   })
