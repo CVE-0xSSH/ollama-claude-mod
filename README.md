@@ -1,13 +1,13 @@
 # Ollama for Claude Code
 
-Use local and cloud Ollama models in Claude Code, in the terminal and Claude Desktop.
+Ollama models in Claude Code, in the terminal and Claude Desktop.
 
 ## Install
 
 Requires Claude Code v2.1.326 or higher, a working Claude account, and Ollama running locally or available at a remote address.
 
 ```sh
-claude plugin install ollama --marketplace ollama/ollama-claude-mod
+claude plugin install ollama --marketplace ollama/ollama-claude-code
 ```
 
 ## Get started
@@ -63,7 +63,7 @@ Ask an administrator to merge these entries into Claude Code's managed settings,
     "ollama": {
       "source": {
         "source": "github",
-        "repo": "ollama/ollama-claude-mod"
+        "repo": "ollama/ollama-claude-code"
       }
     }
   },
@@ -77,7 +77,7 @@ Ask an administrator to merge these entries into Claude Code's managed settings,
 If your organization already uses a [marketplace allowlist](https://code.claude.com/docs/en/plugins/org#allowlist-with-strictknownmarketplaces), ask the administrator to append this GitHub repository to the existing `strictKnownMarketplaces` array. The allowlist controls installation. Routing still requires the managed settings above.
 
 ```json
-{ "source": "github", "repo": "ollama/ollama-claude-mod" }
+{ "source": "github", "repo": "ollama/ollama-claude-code" }
 ```
 
 After the managed plugin loads, start a new Claude Code chat. Choose your model with `/ollama model MODEL`, then run `/ollama full`. Send a test prompt without sensitive data and check the Ollama server logs for a matching `POST /v1/messages` request.
