@@ -2,6 +2,8 @@
 
 Ollama models in Claude Code, in the terminal and Claude Desktop.
 
+![Claude Desktop and a terminal both using Kimi K3.1 Pro through Ollama in Full mode.](docs/screenshots/ollama-claude-code.png)
+
 ## Install
 
 You need Claude Code v2.1.326 or later, a Claude account, and a local or remote Ollama server.
