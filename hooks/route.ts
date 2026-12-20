@@ -1,4 +1,5 @@
 import type { Effort, OllamaModel, Thinking } from '../types'
+import { displayName } from './catalog'
 
 const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 
@@ -69,6 +70,8 @@ export function parseShow(show: Show): Pick<OllamaModel, 'vision' | 'contextLeng
 
 type Block = {
   type: string
+  name?: string
+  description?: string
   text?: string
   signature?: string
   id?: string
@@ -121,16 +124,58 @@ export function textOnlyMessages(messages: Message[] | undefined): Message[] | u
   })
 }
 
+// Keep model names from a custom server confined to identifiers in prompt text.
+function modelReference(model: string): string {
+  return /^\w[\w.:/-]*$/.test(model) ? `${displayName(model)} (model ID "${model}")` : 'an Ollama model'
+}
+
+// Only the model sees this detail. Keep the Agent schema and its Claude model
+// aliases intact, and leave the host's original tool available for Off.
+export function describeSubagents(body: Body, model?: string, inherited?: Body['tools']): Body {
+  if (!model && !inherited) return body
+  const tools = body.tools ?? inherited
+  const agent = tools?.find(tool => tool.name === 'Agent' && tool.input_schema && typeof tool.description === 'string')
+  if (!tools || !agent) return body
+  if (!model) return { ...body, tools }
+  const note = `New subagents are configured to use ${modelReference(model)} through Ollama. The model argument still takes Claude Code aliases.`
+  const description = `${note}\n\n${agent.description}`
+  return { ...body, tools: tools.map(tool => tool === agent ? { ...tool, description } : tool) }
+}
+
+const claudeAgent = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const claudeIdentity = /^You are powered by the model named [^\r\n]+?\. The exact model ID is claude-[\w.-]+(?:\[1m\])?\.(?: Assistant knowledge cutoff is [A-Za-z]+ \d{4}\.)?$/gm
+
+// Desktop sends the environment as a system message. When rebuilding a thread
+// from the API transcript, it becomes a series of reminders on the first user row.
+function ollamaIdentity(body: Body, model: string) {
+  const identity = `You are ${modelReference(model)}, running through Ollama in Claude Code.`
+  const rewrite = (text: string) => text === claudeAgent ? identity : text.replace(claudeIdentity, identity)
+  const systemBlock = (block: Block) => block.type === 'text' && typeof block.text === 'string'
+    ? { ...block, text: rewrite(block.text) } : block
+  // The leading billing block changes each turn and would invalidate the cache prefix.
+  const system = typeof body.system === 'string' ? rewrite(body.system)
+    : body.system?.filter(block => !block.text?.startsWith('x-anthropic-billing-header:')).map(systemBlock)
+  const messages = body.messages?.map((message, index) => {
+    const { role, content } = message
+    if (role === 'system') return { ...message, content: typeof content === 'string' ? rewrite(content) : content.map(systemBlock) }
+    if (index !== 0 || role !== 'user' || !Array.isArray(content)) return message
+    const [environment, reminder] = content
+    if (environment?.type !== 'text' || typeof environment.text !== 'string' ||
+        !environment.text.startsWith('<system-reminder>\n# Environment\n') ||
+        reminder?.type !== 'text' || typeof reminder.text !== 'string' ||
+        !/^<system-reminder>\nYou are powered by [^\n]+\n<\/system-reminder>$/.test(reminder.text)) return message
+    return { ...message, content: [environment, systemBlock(reminder), ...content.slice(2)] }
+  })
+  return { system, messages }
+}
+
 export function toOllamaBody(body: Body, model: string, thinking?: Thinking): string {
   // Ollama 0.40.16 supports web search; other server tools need Anthropic.
   const tools = body.tools?.filter(tool => tool.input_schema !== undefined || tool.type.startsWith('web_search'))
-  // This leading billing block changes each turn and would invalidate the
-  // whole Ollama cache prefix. Keep the rest of the system prompt intact.
-  const system = Array.isArray(body.system) ? body.system.filter(block => !block.text?.startsWith('x-anthropic-billing-header:')) : body.system
   // Ollama's explicit thinking switch takes precedence over named effort.
   const switched = thinking === 'off' ? { thinking: { type: 'disabled' } } : thinking === 'on' ? { thinking: { type: 'enabled' } } : {}
 
-  return JSON.stringify({ ...body, model, tools, system, ...switched })
+  return JSON.stringify({ ...body, model, tools, ...ollamaIdentity(body, model), ...switched })
 }
 
 // Claude rejects unsigned thinking and empty assistant turns in the history.

@@ -150,6 +150,50 @@ test('Full preserves the host step and applies Ollama model and effort to its HT
   expect(bodyOf(f.sent[0])).toMatchObject({ model: 'ollama-model', output_config: { effort: 'low' } })
 })
 
+test('the Agent description follows model changes on short continuations and resets on Off', async () => {
+  const f = fixture('subagent')
+  const system = 'You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5.'
+  const agent = { name: 'Agent', description: 'Launch an agent.', input_schema: { type: 'object' } }
+  const read = { name: 'Read', description: 'Read a file.', input_schema: {} }
+  const tools = [agent, read]
+  const messages = [{ role: 'user', content: 'Who are you?' }]
+  await f.run({ body: { thread: { type: 'create' }, system, tools, messages } })
+  await f.finish(f.id)
+  const nativeChat = bodyOf(f.sent[0])
+  expect(nativeChat).toMatchObject({ model: 'claude-native', system, messages })
+  expect(nativeChat.tools[0].description).toContain('"ollama-model"')
+  expect(nativeChat.tools[0].description).toContain(agent.description)
+  expect(nativeChat.tools[0].input_schema).toEqual(agent.input_schema)
+  expect(nativeChat.tools[1]).toEqual(read)
+
+  await compact(f, { trigger: 'manual' })
+  for (const [turnId, mode, model] of [
+    ['same', 'subagent', 'ollama-model'],
+    ['switch', 'subagent', 'qwen3.5:4b'],
+    ['off', 'off', 'qwen3.5:4b'],
+    ['full', 'full', 'second'],
+    ['native', 'off', 'second'],
+  ] as const) {
+    f.preferences.enabled = mode !== 'off'
+    f.preferences.mode = mode === 'full' ? 'full' : 'subagent'
+    f.preferences.model = model
+    await f.run({ turnId, body: continuation() })
+    await f.finish(turnId)
+    const sent = bodyOf(f.sent.at(-1))
+    if (turnId === 'same') expect(sent.tools).toBeUndefined()
+    else if (mode === 'off') expect(sent.tools).toEqual(tools)
+    else {
+      expect(sent.tools[0].description).toContain(`"${model}"`)
+      expect(sent.tools[0].description).not.toContain('ollama-model')
+    }
+    if (mode === 'full') {
+      expect(sent.system).toContain('Second')
+      expect(sent.system).not.toContain('Opus')
+    }
+    if (turnId === 'native') expect(sent.system).toBe(system)
+  }
+})
+
 test('interrupted streams preserve the original error and never replay', async () => {
   const f = fixture('full', true)
   f.respond = () => ({ value: { ...ok.value, headers: { 'X-Request-ID': 'interrupted-request' }, text: '', isStreaming: true } })
@@ -274,16 +318,24 @@ test('a resumed worker keeps its original settings until completion and then pic
   const f = fixture('subagent')
   const agentId = `${f.id}-worker`
   const resume = { prompt: 'Continue', resume: { agentId } }
+  const body = { messages: [
+    { role: 'user', content: 'Work' },
+    { role: 'system', content: 'You are powered by the model named Haiku 5.5. The exact model ID is claude-haiku-5-5.' },
+  ] }
   await f.run()
   await f.spawn(agentId)
   f.stored.set(`preferences:${f.id}`, { version: 1, value: { ...f.preferences, model: 'replacement' } })
   await f.finish(f.id)
   await f.spawn(agentId, resume)
-  await f.run({ agentId })
+  await f.run({ agentId, body })
   await f.finish(agentId, agentId)
   await f.spawn(agentId, resume)
-  await f.run({ turnId: `${agentId}-next`, agentId })
+  await f.run({ turnId: `${agentId}-next`, agentId, body })
   expect(f.sent.map(input => bodyOf(input).model)).toEqual(['claude-native', 'ollama-model', 'replacement'])
+  for (const sent of f.sent.slice(1).map(bodyOf)) {
+    expect(sent.messages[1].content).toContain(`"${sent.model}"`)
+    expect(sent.messages[1].content).not.toContain('Haiku')
+  }
 })
 
 function forkRequest(f: ReturnType<typeof fixture>, model: string): FetchInput {

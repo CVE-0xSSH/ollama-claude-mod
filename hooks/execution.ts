@@ -4,7 +4,7 @@ import { route } from './settings'
 import { atEndpoint, getChat, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
-import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
+import { describeSubagents, matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
 import { allowNativeModel, isClaudeModel } from './models'
 import { redactResponseBody } from './diagnostics'
@@ -14,6 +14,7 @@ type Body = Parameters<typeof toOllamaBody>[0]
 type HistoryEntry = {
   request: Body
   ollama: boolean
+  subagentModel?: string
   turnId?: string
   rows?: Parameters<typeof matchingReply>[0]
   replyUuid?: string
@@ -22,6 +23,7 @@ type Run = {
   sessionId: string
   connection?: Connection
   model: string
+  subagentModel?: string
   effort?: Thinking
   stepModel: string
   resolvedModel?: string
@@ -151,7 +153,7 @@ async function remember($: EngineInterface, run: Run, loop: string, body: Body):
   if (ollama) history.set(key, { request: body, ollama, turnId: run.turnId, rows: [] })
   else {
     const template = body.thread?.type === 'continue' ? continuationTemplate(body, history.get(key)?.request) : body
-    if (template) history.set(key, templateOnly(template))
+    if (template) history.set(key, { ...templateOnly(template), subagentModel: run.subagentModel })
   }
   // Only the provider of the last main reply needs to survive a hot reload.
   if (loop !== MAIN || ollama === Boolean(run.ollamaThread)) return
@@ -180,6 +182,7 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   const effort = worker ? view.preferences.subagentEffort : view.preferences.fullEffort
   const run: Run = {
     sessionId, stepModel, model, effort, worker,
+    subagentModel: worker ? undefined : workerModel,
     passthrough: mode === 'off',
     ollamaThread: !worker && (history.get(historyKey(sessionId, MAIN))?.ollama ?? view.ollamaThread),
     previousWorker: agentId ? view.workers?.find(w => w.agentId === agentId) : undefined,
@@ -306,8 +309,9 @@ export async function executionCompact($: EngineInterface, e: Parameters<Hook<'s
   try {
     const result = await next(e)
     // Compaction can keep the last reply's UUID while replacing its entire prefix.
-    if (e.trigger !== 'precompute' && result.messages && previous && history.get(key) === previous) {
-      history.set(key, templateOnly(previous.request, previous.ollama))
+    // Native entries already contain only the template and delegation setting.
+    if (e.trigger !== 'precompute' && result.messages && previous?.ollama && history.get(key) === previous) {
+      history.set(key, templateOnly(previous.request, true))
     }
     return result
   } finally {
@@ -518,7 +522,12 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   }
 
   if (!run.model) {
-    const response = await nativeRequest(whole, changed || whole !== body)
+    // A short continuation inherits the previous tools. Send a fresh description
+    // only when the target changes, including restoring the original on Off.
+    const previous = !whole.tools && whole.thread?.type === 'continue' ? history.get(historyKey(run.sessionId, loop)) : undefined
+    const inherited = previous?.subagentModel !== run.subagentModel ? previous?.request.tools : undefined
+    const outgoing = compacting || run.worker ? whole : describeSubagents(whole, run.subagentModel, inherited)
+    const response = await nativeRequest(outgoing, changed || outgoing !== body)
     if (!compacting && !run.worker && response.value?.ok && !next.signal.aborted) await remember($, run, loop, whole)
     return response
   }
@@ -600,7 +609,8 @@ async function sendToOllama($: EngineInterface, run: Run, connection: Connection
   // capabilities once per run, not again before every step.
   try {
     if (run.modelInfo instanceof Error) throw run.modelInfo
-    request = await prepareRequest($, whole, run.model, run.effort, connection, run.modelInfo)
+    const outgoing = loop === MAIN ? describeSubagents(whole, run.subagentModel) : whole
+    request = await prepareRequest($, outgoing, run.model, run.effort, connection, run.modelInfo)
   } catch (error) {
     if (next.signal.aborted) return { deny: 'Request cancelled.' }
     if (error instanceof OllamaConnectionError) return fail($, run, 'connection', error.message)
