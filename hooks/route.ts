@@ -149,7 +149,7 @@ const claudeIdentity = /^You are powered by the model named [^\r\n]+?\. The exac
 // from the API transcript, it becomes a series of reminders on the first user row.
 function ollamaIdentity(body: Body, model: string) {
   const identity = `You are ${modelReference(model)}, running through Ollama in Claude Code.`
-  const rewrite = (text: string) => text === claudeAgent ? identity : text.replace(claudeIdentity, identity)
+  const rewrite = (text: string) => text.replaceAll(claudeAgent, identity).replace(claudeIdentity, identity)
   const systemBlock = (block: Block) => block.type === 'text' && typeof block.text === 'string'
     ? { ...block, text: rewrite(block.text) } : block
   // The leading billing block changes each turn and would invalidate the cache prefix.

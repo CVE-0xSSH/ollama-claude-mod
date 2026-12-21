@@ -19,6 +19,19 @@ function fixture(options: { host?: string; key?: string; capabilities?: string[]
 const local = { base: 'http://localhost:11434', key: '' }
 const body = { model: 'claude-native', messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'custom', input_schema: {} }] }
 const opus = 'You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026.'
+const claudeAgent = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+
+test('a combined system prompt replaces both Claude identities and keeps the surrounding instructions', async () => {
+  const { engine } = fixture()
+  const system = `Keep this. ${claudeAgent} Keep this too.\n${opus}\nUse the tools.`
+  const native = { ...body, system, messages: [{ role: 'user', content: system }] }
+  const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
+  const sent = JSON.parse(String(request.init.body))
+  const identity = 'You are Qwen3.5 (4b) (model ID "qwen3.5:4b"), running through Ollama in Claude Code.'
+  expect(sent.system).toBe(`Keep this. ${identity} Keep this too.\n${identity}\nUse the tools.`)
+  expect(sent.messages).toEqual(native.messages)
+  expect(native.system).toBe(system)
+})
 
 test('only host identity text changes on the outgoing Ollama request', async () => {
   const { engine } = fixture()
@@ -32,7 +45,7 @@ test('only host identity text changes on the outgoing Ollama request', async () 
   const native = {
     ...body,
     system: [
-      { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+      { type: 'text', text: claudeAgent },
       { type: 'text', text: 'Use the Claude Code tools. Opus 5.5 is available.' },
     ],
     messages: [...conversation, { role: 'system', content: [context] }],
