@@ -6,7 +6,7 @@ Ollama models in Claude Code, in the terminal and Claude Desktop.
 
 ## Install
 
-You need Claude Code v2.1.326 or later, a Claude account, and a local or remote Ollama server.
+You need Claude Code v2.1.337 or later, a Claude account, and a local or remote Ollama server.
 
 ```sh
 claude plugin install ollama --marketplace ollama/ollama-claude-code
@@ -26,7 +26,7 @@ Switch modes in the Ollama bar or with a command.
 
 By default, **Subagents** uses Inkling 2 Small and **Full** uses Kimi K3.1 Pro. Both run on Ollama Cloud. Once you choose a model, both modes use it.
 
-Use `/ollama model MODEL` to select a model by name. Open settings with `/ollama` or **…** in the bar.
+In the terminal, type to filter models and versions, use ↑ and ↓ to move, and press Enter to select or Esc to cancel. Use `/ollama model MODEL` to select a model by name. Open settings with `/ollama` or **…** in the bar.
 
 ## Uninstall
 

@@ -8,6 +8,8 @@ import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress } from './route'
+import { pickerMenu } from './menu'
+import { modelChoices, modelOptions } from './catalog'
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : 'Could not save this change. Try again.'
@@ -17,8 +19,10 @@ let refreshVersion = 0
 let selectionVersion = 0
 let refreshedSession = ''
 
-async function desktopSession($: EngineInterface): Promise<boolean> {
-  return await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop' || (await $.session.surfaces()).includes('desktop')
+async function commandSurface($: EngineInterface) {
+  if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return 'desktop'
+  const surfaces = await $.session.surfaces()
+  return surfaces.includes('desktop') ? 'desktop' : surfaces.includes('terminal') ? 'terminal' : undefined
 }
 
 // A model confirmed by /api/show can be missing from /api/tags.
@@ -74,6 +78,14 @@ async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | '
       (modelWindow?.model !== model || modelWindow.endpoint !== endpoint)) {
     void refreshConfiguredWindow($, { owner, preferences, inspect: true }).catch(() => undefined)
   }
+}
+
+// A command leaves the keyboard in the composer. Only a pane can request
+// focus on open, so the terminal picker gets its own search field.
+async function openModelPicker($: EngineInterface) {
+  await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null, pickerQuery: '' }))
+  void refresh($, 'picker').catch(() => undefined)
+  await $.ui.open({ id: 'ollama-model', title: 'Ollama models', focus: true, closeOnEscape: true, rows: 12 })
 }
 
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string) {
@@ -192,7 +204,10 @@ export const register: Register = on => {
     try {
       const [command, ...rest] = e.args.trim().split(/\s+/)
       if (!command || (command === 'model' && !rest.length)) {
-        await openSettings($, await desktopSession($) ? 'desktop' : command === 'model' ? 'model' : 'settings')
+        const surface = await commandSurface($)
+        if (surface === 'desktop') await openSettings($, 'desktop')
+        else if (command === 'model' && surface === 'terminal') await openModelPicker($)
+        else await openSettings($, command === 'model' ? 'model' : 'settings')
         return {}
       }
       let saved
@@ -235,6 +250,26 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => await isLaunched($) ? next(e) : executionComplete($, e, next))
   on('session.compact', async ($, e, next) => await isLaunched($) ? next(e) : executionCompact($, e, next))
   on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
+
+  // Move focus with the rows instead of scrolling past the active button.
+  on('ui.key', { component: ['Pane', 'AbovePrompt'], plugin: 'ollama', key: ['up', 'down'] }, async ($, e, next) => {
+    if (e.ctrl || e.meta || e.shift) return next(e)
+    if (e.component === 'Pane' ? e.requestId !== 'ollama-model' : (await readView($)).openMenu?.key !== 'model') return next(e)
+    return next({ ...e, action: e.key === 'up' ? 'abovePrompt:previous' : 'abovePrompt:next' })
+  })
+
+  on('ui.render', { component: 'Pane', requestId: 'ollama-model' }, async ($, e) => {
+    const state = await getChat($, 'cached')
+    const { model } = state.route
+    const options = modelOptions(modelChoices(state.models, model), model, !!state.pickerQuery?.trim())
+    return pickerMenu($, e, { key: 'model', query: state.pickerQuery }, { key: 'model', value: model, options, searchable: true,
+      onSelect: model => change($, { model }, state.owner),
+    }, async openMenu => {
+      if (await $.session.id() !== state.owner) return
+      if (!openMenu) return $.ui.close({ id: 'ollama-model' })
+      await updateView($, current => ({ ...current, pickerQuery: openMenu.query }))
+    })
+  })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (await isLaunched($)) return next(e)

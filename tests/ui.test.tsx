@@ -360,6 +360,31 @@ test('Desktop /ollama model shows the native select alongside effort and Advance
   await ui.unmount()
 })
 
+test('terminal /ollama model opens a focused, searchable pane and closes on selection', async ($, on) => {
+  const f = setup(on, { ...initial, preferences: { ...initial.preferences, mode: 'subagent' } })
+  const opened: unknown[] = []
+  const closed: string[] = []
+  on('ui.open', (_, e) => { opened.push(e); return { value: { isPlaced: true } } })
+  on('ui.close', (_, e) => { closed.push(e.id); return { value: undefined } })
+  f.http((_, e) => reply({ capabilities: ['tools'], models: e.url === 'https://ollama.com/api/tags'
+    ? ['flash', 'flash:1017'].map(name => ({ name, capabilities: ['tools'] })) : [] }))
+  expect(await command($, 'model')).toEqual({})
+  await f.clock.settle()
+  expect(opened).toMatchObject([{ id: 'ollama-model', focus: true, closeOnEscape: true }])
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'Pane', requestId: 'ollama-model',
+    props: { title: 'Ollama models', placement: 'inline', isFocused: true, bodyColumns: 80, scroll: { offset: 0, bodyRows: 10 }, view: {} } })
+  expect((await ui.find({ key: 'model-search' }))?.props.autoFocus).toBe(true)
+  expect(await ui.find({ key: 'model-option-flash:cloud' })).toBeDefined()
+  expect(await ui.find({ key: 'model-option-flash:1017-cloud' })).toBeUndefined()
+  await ui.input({ key: 'model-search', kind: 'change', text: '1017' })
+  expect(await ui.find({ key: 'model-option-flash:1017-cloud' })).toBeDefined()
+  expect(f.writes).toEqual([])
+  await ui.input({ key: 'model-search', text: '1017' })
+  expect(closed).toEqual(['ollama-model'])
+  expect(f.state().preferences).toMatchObject({ enabled: true, mode: 'full', model: 'flash:1017-cloud' })
+  await ui.unmount()
+})
+
 test('after resume the terminal loads models from both /ollama and the settings button', async ($, on) => {
   const endpoint = 'http://picker-reopen:11434'
   const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, enabled: false } })

@@ -3,6 +3,7 @@
   "version": "0.2.3-120326",
   "description": "Use Ollama for this Claude Code chat or its native subagents",
   "types": "./types/index.d.ts",
+  "engines": { "claude-code": ">=2.1.337" },
   "author": {
     "name": "Ollama"
   }
