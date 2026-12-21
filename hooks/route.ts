@@ -70,8 +70,6 @@ export function parseShow(show: Show): Pick<OllamaModel, 'vision' | 'contextLeng
 
 type Block = {
   type: string
-  name?: string
-  description?: string
   text?: string
   signature?: string
   id?: string
@@ -125,29 +123,8 @@ export function textOnlyMessages(messages: Message[] | undefined): Message[] | u
 }
 
 // Keep model names from a custom server confined to identifiers in prompt text.
-function modelReference(model: string): string {
+export function modelReference(model: string): string {
   return /^\w[\w.:/-]*$/.test(model) ? `${displayName(model)} (model ID "${model}")` : 'an Ollama model'
-}
-
-const agentIntro = 'New subagents are configured to use '
-const agentSuffix = ' through Ollama. The model argument still takes Claude Code aliases.'
-
-// The host may already have rendered this description, including for an
-// older model. Replace only our own opening paragraph on a restored request.
-export function agentDescription(description: string, model?: string): string {
-  const first = description.split('\n\n', 1)[0]!
-  const original = first.startsWith(agentIntro) && first.endsWith(agentSuffix) ? description.slice(first.length + 2) : description
-  return model ? `${agentIntro}${modelReference(model)}${agentSuffix}\n\n${original}` : original
-}
-
-export function describeSubagents(body: Body, model?: string, inherited?: Body['tools']): Body {
-  const request = !body.tools && inherited ? { ...body, tools: inherited } : body
-  const { tools } = request
-  const agent = tools?.find(tool => tool.name === 'Agent' && tool.input_schema)
-  if (!tools || typeof agent?.description !== 'string') return request
-  const description = agentDescription(agent.description, model)
-  if (description === agent.description) return request
-  return { ...request, tools: tools.map(tool => tool === agent ? { ...tool, description } : tool) }
 }
 
 const claudeAgent = "You are a Claude agent, built on Anthropic's Claude Agent SDK."

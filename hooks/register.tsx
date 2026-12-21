@@ -7,7 +7,7 @@ import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, r
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
-import { agentDescription, connectionAddress } from './route'
+import { connectionAddress, modelReference } from './route'
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : 'Could not save this change. Try again.'
@@ -144,13 +144,17 @@ let launched: boolean | undefined
 const isLaunched = async ($: EngineInterface) => launched ??= await usesOllamaLauncher($)
 
 export const register: Register = on => {
-  // Let Claude Code send fresh tools when the target changes, even after
-  // a reload or resume has discarded the in-memory request template.
+  // Claude Code caches this description. On resume it can have a different
+  // one on record, including an Ollama description when the chat is now Off.
+  let described: { owner: string; worker: string } | undefined
   on('tool.describe', { tool: 'Agent' }, async ($, e, next) => {
     const result = await next(e)
     if (e.provider.plugin !== 'engine' || await isLaunched($)) return result
-    const { route: { worker } } = await getChat($, 'cached')
-    return { ...result, description: agentDescription(result.description, worker), breakPromptCache: true }
+    const { owner, route: { worker } } = await getChat($, 'cached')
+    const changed = described?.owner !== owner || described.worker !== worker
+    described = { owner, worker }
+    const note = worker ? `New subagents are configured to use ${modelReference(worker)} through Ollama. The model argument still takes Claude Code aliases.\n\n` : ''
+    return { ...result, description: note + result.description, breakPromptCache: changed || result.breakPromptCache }
   })
 
   on('session.start', async ($, e, next) => {

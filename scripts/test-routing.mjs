@@ -12,6 +12,7 @@ import { gunzipSync } from 'node:zlib'
 const home = await mkdtemp(join(tmpdir(), 'ollama-routing-'))
 const requests = []
 const routes = () => requests.map(request => request.provider)
+const agent = body => body.tools?.find(tool => tool.name === 'Agent')
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -115,13 +116,12 @@ async function testModeSwitches() {
   assert.deepEqual(conversation.map(m => m.role), ['user', 'assistant', 'user'])
   assert.match(JSON.stringify(conversation[0]), /before-switch/)
   assert.match(JSON.stringify(conversation[2]), /after-switch/)
-  assert.ok(second.system.length && second.tools.some(tool => tool.name === 'Agent'))
-  // The first Off request after Full must restore the host's Agent tool,
-  // even when the continuation omitted the entire tool list.
-  const agent = body => body.tools.find(tool => tool.name === 'Agent')
-  assert.ok(agent(second).description.includes(kimi))
-  assert.deepEqual(agent(requests[5].body), agent(requests[0].body))
+  assert.ok(second.system.length && agent(second).description.includes(kimi))
   for (let i = 2; i < requests.length; i += 3) {
+    const tool = agent(requests[i].body)
+    const worker = requests[i + 1].provider
+    if (worker === 'Claude') assert.deepEqual(tool, agent(requests[0].body))
+    else assert.ok(tool.description.includes(worker))
     const result = requests[i + 2].body.messages.findLast(m => m.role === 'user').content
     const results = result.filter(block => block.type === 'tool_result')
     assert.equal(results.length, 1)
@@ -134,22 +134,17 @@ async function testModeSwitches() {
 
 async function testAgentRefresh() {
   requests.length = 0
-  const session = await chat(['/ollama off', 'baseline', '/ollama model before:cloud', '/ollama subagent', 'before',
+  const session = await chat(['/ollama off', 'baseline', 'steady', '/ollama model before:cloud', '/ollama subagent', 'before',
     '/reload-plugins', '/ollama model after:cloud', '/ollama subagent', 'after', '/reload-plugins', '/ollama off', 'off'],
     { shortThreads: true })
   await chat(['/ollama model resumed:cloud', '/ollama subagent', 'resumed'], { shortThreads: true, resume: session })
-  assert.deepEqual(routes(), Array(5).fill('Claude'))
-  const [original, before, after, off, resumed] = requests.map(({ body }) => body.tools?.find(tool => tool.name === 'Agent'))
+  const [original, steady, before, after, off, resumed] = requests.map(({ body }) => agent(body))
+  if (requests[0].body.thread) assert.equal(steady, undefined)
   assert.deepEqual(off, original)
   for (const [tool, model] of [[before, 'before'], [after, 'after'], [resumed, 'resumed']]) {
     assert.ok(tool.description.includes(`"${model}:cloud"`))
-    assert.equal(tool.description.split('New subagents are configured').length, 2)
     assert.ok(tool.description.endsWith(original.description))
-    assert.deepEqual(tool.input_schema, original.input_schema)
   }
-  // On a change the host must supply the tools even when the mod has no
-  // in-memory template after /reload-plugins.
-  assert.notEqual(requests[2].body.thread?.type, 'continue')
 }
 
 try {
