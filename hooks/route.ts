@@ -146,12 +146,21 @@ function ollamaIdentity(body: Body, model: string) {
     const { role, content } = message
     if (role === 'system') return { ...message, content: typeof content === 'string' ? rewrite(content) : content.map(systemBlock) }
     if (index !== firstUser || !Array.isArray(content)) return message
-    const [environment, reminder] = content
-    if (environment?.type !== 'text' || typeof environment.text !== 'string' ||
-        !environment.text.startsWith('<system-reminder>\n# Environment\n') ||
-        reminder?.type !== 'text' || typeof reminder.text !== 'string' ||
-        !/^<system-reminder>\nYou are powered by [^\n]+\n<\/system-reminder>$/.test(reminder.text)) return message
-    return { ...message, content: [environment, systemBlock(reminder), ...content.slice(2)] }
+    // Only the leading reminder group belongs to the host. A user can
+    // quote the same reminder later in the message.
+    let environment = false
+    let updated: Block[] | undefined
+    for (const [i, block] of content.entries()) {
+      if (block.type !== 'text' || typeof block.text !== 'string') break
+      const reminder = /^<system-reminder>(.*)<\/system-reminder>$/s.exec(block.text)?.[1]?.trim()
+      if (reminder === undefined) break
+      if (reminder.startsWith('# Environment\n')) environment = true
+      if (!updated && !reminder.includes('\n') && reminder.match(claudeIdentity)) {
+        updated = content.with(i, { ...block, text: block.text.replace(reminder, identity) })
+      }
+      if (environment && updated) return { ...message, content: updated }
+    }
+    return message
   })
   return { system, messages }
 }
