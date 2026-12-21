@@ -95,6 +95,11 @@ async function openModelPicker($: EngineInterface, includeClaude = false) {
   return true
 }
 
+async function showTerminalModels($: EngineInterface, owner: string) {
+  if (await $.session.id() !== owner) return
+  if (!await openModelPicker($)) await openSettings($, 'model')
+}
+
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string) {
   const chat = await getChat($, 'cached')
   const id = chat.owner
@@ -264,9 +269,9 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
     if (!e.props.isLive || e.props.agent || await isLaunched($)) return next(e)
-    const { route: { main }, models, routingWarning } = await getChat($, 'cached')
+    const { owner, route: { main }, models, routingWarning } = await getChat($, 'cached')
     if (!main || routingWarning?.model === main && !routingWarning.worker) return next(e)
-    return renderWelcome($, e, main, models.find(row => row.name === main))
+    return renderWelcome($, e, main, () => showTerminalModels($, owner), models.find(row => row.name === main))
   })
 
   // Move focus with the rows instead of scrolling past the active button.
@@ -308,6 +313,7 @@ export const register: Register = on => {
     const state = await getChat($, 'cached')
     const owner = state.owner
     return renderUI($, e, state, {
+      showTerminalModels: () => showTerminalModels($, owner),
       setMode: value => change($, value === 'never' ? { enabled: false } : { enabled: true, mode: value }, owner),
       setModel: model => change($, { model }, owner),
       setEffort: value => change($, { [state.preferences.mode === 'full' ? 'fullEffort' : 'subagentEffort']: value }, owner),

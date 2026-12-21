@@ -7,6 +7,7 @@ export type Menu = {
   value: string
   options: { value: string; label: string }[]
   searchable?: boolean
+  hideTrigger?: boolean
   onSelect: (value: string) => Promise<void>
 }
 
@@ -51,7 +52,7 @@ export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt' | 'P
   return (
     <Box key={`${key}-menu`} flexDirection="column" alignItems="flex-start">
       {e.component === 'Pane' ? <Text weight="bold">{label}  <Text dimColor>↑↓ move · Enter select · Esc cancel</Text></Text> :
-        <Button key={key} plain={e.surface === 'desktop' ? undefined : true} label={`${title}${isOpen ? ' ▴' : ' ▾'}`}
+        menu.hideTrigger ? null : <Button key={key} plain={e.surface === 'desktop' ? undefined : true} label={`${title}${isOpen ? ' ▴' : ' ▾'}`}
           onPress={() => setOpen(isOpen ? null : { key })} />}
       {isOpen ? (
         <Box key={`${key}-list`} flexDirection="column" flexShrink={0} paddingX={1} paddingTop={rowGap} rowGap={rowGap}>
