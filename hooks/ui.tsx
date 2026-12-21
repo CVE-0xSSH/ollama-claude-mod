@@ -179,7 +179,7 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
       {notice ? <Text key="notice">{notice}</Text> : null}
       {state.settingsOpen ? (
         <Box key="settings-panel" flexDirection="column" paddingTop={isDesktop ? 'md' : undefined} rowGap={settingsGap}>
-          {!openRow || openRow === 'model' ? field('Model', modelControl, openRow === 'model') : null}
+          {!openRow || openRow === 'model' ? field(mode === 'full' ? 'Model' : 'Model (Full)', modelControl, openRow === 'model') : null}
           {efforts.length > 0 && (!openRow || openRow === 'effort') ? field('Effort', label => picker({ key: 'effort', label, value: currentEffort ?? '',
             options: efforts.map(value => ({ value, label: effortLabels[value] })),
             onSelect: value => actions.setEffort(value === selected?.defaultEffort ? undefined : value as Thinking) })) : null}

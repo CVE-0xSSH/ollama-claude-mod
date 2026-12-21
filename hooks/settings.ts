@@ -130,7 +130,10 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
   }
   // Capture and validate the complete edit before waiting or writing anything.
   const { mode, model } = patch
-  const edits = fields.filter(field => Object.hasOwn(patch, field)).map(field => ({ field, value: patch[field] }))
+  // Write the validated model before activating Full. A failed model write
+  // must never enable routing to a previously saved model.
+  const order = model && patch.enabled ? fields.toReversed() : fields
+  const edits = order.filter(field => Object.hasOwn(patch, field)).map(field => ({ field, value: patch[field] }))
   if (edits.some(({ field, value }) => !validField(field, value) || field === 'model' && typeof value === 'string' && !value.trim())) throw new Error('Invalid chat preference changes.')
   const chatKey = key(sessionId)
   const releaseDefaults = await lock('defaults')

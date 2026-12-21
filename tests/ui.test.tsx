@@ -128,7 +128,7 @@ test('a reload keeps the unedited chat Off when another chat changed the default
   await ui.unmount()
 })
 
-test('Ollama rejects invalid commands and keeps a model selected while Off', async ($, on) => {
+test('a named model starts Full from Off and stays selected when switching to Subagents', async ($, on) => {
   const f = setup(on)
   for (const args of ['off extra', 'full extra', 'subagent extra', 'never', 'status']) {
     const result = await command($, args)
@@ -137,9 +137,35 @@ test('Ollama rejects invalid commands and keeps a model selected while Off', asy
   }
   expect(f.writes).toEqual([])
   await command($, 'off')
-  await command($, 'model second')
-  expect(f.state().preferences).toMatchObject({ enabled: false, model: 'second' })
+  expect((await command($, 'model second')).text).toContain('Full · second')
+  expect(f.state().preferences).toMatchObject({ enabled: true, mode: 'full', model: 'second' })
   expect((await command($, 'subagent')).text).toContain('Subagents · second')
+})
+
+test('Desktop starts Full on selection, leaving Subagents unchanged if validation fails', async ($, on) => {
+  const preferences = { ...initial.preferences, mode: 'subagent' as const }
+  const f = setup(on, { ...initial, preferences }, 'claude-desktop')
+  f.http((_, e) => e.url.endsWith('/api/show') && JSON.parse(String(e.init?.body)).model === 'missing'
+    ? reply({}, 404) : reply({ models: [{ name: 'missing' }, { name: 'second' }], capabilities: ['tools'] }))
+  await command($, 'model')
+  await f.clock.settle()
+  const ui = await mount($)
+  await ui.select({ key: 'model', value: 'missing' })
+  expect(f.state().preferences).toEqual(preferences)
+  expect(f.writes).toEqual([])
+  await ui.select({ key: 'model', value: 'second' })
+  expect(f.state().preferences).toEqual({ ...initial.preferences, model: 'second' })
+  expect(f.values.get('preference-defaults-v1')).toMatchObject({ value: { enabled: true, mode: 'full', full: 'second' } })
+  await ui.unmount()
+})
+
+test('a failed model write cannot switch an Off chat to Full', async ($, on) => {
+  const preferences = { ...initial.preferences, enabled: false, mode: 'subagent' as const }
+  const f = setup(on, { ...initial, preferences })
+  f.failStore('preferences:ui-test:model')
+  expect((await command($, 'model second')).exitCode).toBe(1)
+  expect(f.state().preferences).toEqual(preferences)
+  expect(f.writes).toEqual([])
 })
 
 test('Full checks only the selected local model and keeps effort across picker refreshes', async ($, on) => {
@@ -219,30 +245,31 @@ test('a missing model changes neither this chat nor the default through the comm
   await ui.unmount()
 })
 
-test('a slow model check cannot replace a newer selection or its defaults', async ($, on) => {
-  const f = setup(on, { ...initial, endpoint: 'http://selection-order:11434' })
-  let release!: () => void
-  let notify!: () => void
-  const waiting = new Promise<void>(resolve => { notify = resolve })
-  const pending = new Promise<void>(resolve => { release = resolve })
-  f.http(async (_, e) => {
-    if (e.url.endsWith('/api/show') && JSON.parse(String(e.init?.body)).model === 'slow') {
-      notify()
-      await pending
-    }
-    return reply()
+for (const newer of ['model newer', 'off']) {
+  test(`a slow model check cannot replace /ollama ${newer} or its defaults`, async ($, on) => {
+    const f = setup(on, { ...initial, endpoint: 'http://selection-order:11434' })
+    let release!: () => void
+    let notify!: () => void
+    const waiting = new Promise<void>(resolve => { notify = resolve })
+    const pending = new Promise<void>(resolve => { release = resolve })
+    f.http(async (_, e) => {
+      if (e.url.endsWith('/api/show') && JSON.parse(String(e.init?.body)).model === 'slow') {
+        notify()
+        await pending
+      }
+      return reply()
+    })
+    const older = command($, 'model slow')
+    await waiting
+    await command($, newer)
+    release()
+    await older
+    await f.clock.settle()
+    const model = newer === 'off' ? 'first' : 'newer'
+    expect(f.state().preferences).toMatchObject({ model, enabled: newer !== 'off' })
+    expect(f.values.get('preference-defaults-v1')).toMatchObject({ value: { full: model, subagent: model, enabled: newer !== 'off' } })
   })
-  const choose = (name: string) => command($, `model ${name}`)
-  const older = choose('slow')
-  await waiting
-  await choose('newer')
-  release()
-  await older
-  await f.clock.settle()
-  expect(f.state().preferences.model).toBe('newer')
-  expect(f.values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'newer' })
-  expect(f.values.get('preference-defaults-v1')).toMatchObject({ value: { full: 'newer', subagent: 'newer' } })
-})
+}
 
 test('Off makes no startup or native picker requests and still discovers models on demand', async ($, on) => {
   const endpoint = 'http://off-startup:11434'
@@ -254,15 +281,16 @@ test('Off makes no startup or native picker requests and still discovers models 
   await command($, '', 'model')
   await f.clock.settle()
   expect(f.requests).toEqual([])
-  await command($, 'model first')
-  expect(f.requests).toContain(`${endpoint}/api/show`)
-  expect(f.requests).not.toContain(`${endpoint}/api/tags`)
   await command($, 'model')
   await f.clock.settle()
   expect(f.requests).toContain(`${endpoint}/api/tags`)
   expect(f.state().models.map(model => model.name)).toContain('found')
   expect(f.state().preferences.enabled).toBe(false)
   expect(nativeCommands).toEqual([''])
+  f.requests.length = 0
+  await command($, 'model first')
+  expect(f.requests).toContain(`${endpoint}/api/show`)
+  expect(f.requests).not.toContain(`${endpoint}/api/tags`)
 })
 
 test('Subagents waits for settings or a worker before looking up the model', async ($, on) => {
@@ -366,7 +394,7 @@ test('after resume the terminal loads models from both /ollama and the settings 
   expect(await ui.find({ key: 'model-option-model-old' })).toBeUndefined()
   expect(f.writes).toEqual([])
   await ui.press({ key: 'model-option-model-new' })
-  expect(f.state().preferences).toMatchObject({ model: 'model-new', enabled: false })
+  expect(f.state().preferences).toMatchObject({ model: 'model-new', mode: 'full', enabled: true })
   await ui.unmount()
 })
 

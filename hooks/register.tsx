@@ -80,12 +80,13 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   const chat = await getChat($, 'cached')
   const id = chat.owner
   if (owner !== undefined && owner !== id) return chat
-  const selection = patch.model ? ++selectionVersion : undefined
+  // A later mode change must also win over a pending model lookup.
+  const selection = patch.model || 'enabled' in patch ? ++selectionVersion : undefined
   const connection = patch.model ? await getConnection($) : undefined
   const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
   if (id !== await $.session.id() || selection && selection !== selectionVersion) return getChat($, 'cached')
   if (prepared?.info instanceof Error) throw prepared.info
-  const saved = await saveChat($, id, patch, chat.preferences)
+  const saved = await saveChat($, id, patch.model ? { ...patch, enabled: true, mode: 'full' } : patch, chat.preferences)
   if (('enabled' in patch || patch.model) && id === await $.session.id()) {
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, preferences: saved.preferences, connection, prepared, inspect }).catch(() => undefined)
@@ -202,7 +203,6 @@ export const register: Register = on => {
       } else throw new Error('Use /ollama model [MODEL], /ollama full, /ollama subagent, or /ollama off.')
       if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return {}
       const { mode, model } = saved.route
-      if (command === 'model') return { text: `Ollama model · ${model}`, isTextDisplayOnly: true }
       if (mode === 'off') return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
       return { text: `Ollama · ${modeLabels[mode]} · ${model}`, isTextDisplayOnly: true }
     } catch (error) { return { text: message(error), isTextDisplayOnly: true, exitCode: 1 } }
