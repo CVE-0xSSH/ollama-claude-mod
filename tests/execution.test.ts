@@ -209,6 +209,18 @@ test('the Agent description follows model changes on short continuations and res
   }
 })
 
+test('Off restores inherited tools even without an editable Agent description', async () => {
+  const read = { name: 'Read', description: 'Read a file.', input_schema: {} }
+  for (const tools of [[read], [read, { name: 'Agent', input_schema: {} }], [read, { name: 'Agent', description: 'Delegate.' }]]) {
+    const f = fixture('subagent')
+    await f.run({ body: { thread: { type: 'create' }, system: 'Instructions', tools, messages: [{ role: 'user', content: 'hello' }] } })
+    await f.finish(f.id)
+    f.preferences.enabled = false
+    await f.run({ turnId: f.id + '-off', body: continuation() })
+    expect(bodyOf(f.sent.at(-1)).tools).toEqual(tools)
+  }
+})
+
 test('interrupted streams preserve the original error and never replay', async () => {
   const f = fixture('full', true)
   f.respond = () => ({ value: { ...ok.value, headers: { 'X-Request-ID': 'interrupted-request' }, text: '', isStreaming: true } })

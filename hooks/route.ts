@@ -132,14 +132,14 @@ function modelReference(model: string): string {
 // Only the model sees this detail. Keep the Agent schema and its Claude model
 // aliases intact, and leave the host's original tool available for Off.
 export function describeSubagents(body: Body, model?: string, inherited?: Body['tools']): Body {
-  if (!model && !inherited) return body
-  const tools = body.tools ?? inherited
+  const request = !body.tools && inherited ? { ...body, tools: inherited } : body
+  if (!model) return request
+  const { tools } = request
   const agent = tools?.find(tool => tool.name === 'Agent' && tool.input_schema && typeof tool.description === 'string')
-  if (!tools || !agent) return body
-  if (!model) return { ...body, tools }
+  if (!tools || !agent) return request
   const note = `New subagents are configured to use ${modelReference(model)} through Ollama. The model argument still takes Claude Code aliases.`
   const description = `${note}\n\n${agent.description}`
-  return { ...body, tools: tools.map(tool => tool === agent ? { ...tool, description } : tool) }
+  return { ...request, tools: tools.map(tool => tool === agent ? { ...tool, description } : tool) }
 }
 
 const claudeAgent = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
