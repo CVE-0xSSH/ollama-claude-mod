@@ -116,6 +116,11 @@ async function testModeSwitches() {
   assert.match(JSON.stringify(conversation[0]), /before-switch/)
   assert.match(JSON.stringify(conversation[2]), /after-switch/)
   assert.ok(second.system.length && second.tools.some(tool => tool.name === 'Agent'))
+  // The first Off request after Full must restore the host's Agent tool,
+  // even when the continuation omitted the entire tool list.
+  const agent = body => body.tools.find(tool => tool.name === 'Agent')
+  assert.ok(agent(second).description.includes(kimi))
+  assert.deepEqual(agent(requests[5].body), agent(requests[0].body))
   for (let i = 2; i < requests.length; i += 3) {
     const result = requests[i + 2].body.messages.findLast(m => m.role === 'user').content
     const results = result.filter(block => block.type === 'tool_result')
