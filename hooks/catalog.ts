@@ -4,7 +4,7 @@ export const CLOUD_CATALOG = 'https://ollama.com/api/tags'
 
 const families: Record<string, string> = { clef: 'clef', deepseek: 'DeepSeek', glm: 'GLM', 'gpt-oss': 'GPT-OSS', mimo: 'MiMo', minimax: 'MiniMax' }
 
-export function displayName(model: string, showLatest = false): string {
+export function displayName(model: string): string {
   if (!model) return 'Claude'
   const claude = /^claude-([a-z]+)-(\d+)(?:-(\d+))?/.exec(model)
   if (claude) return `${claude[1]![0]!.toUpperCase()}${claude[1]!.slice(1)} ${claude[2]}${claude[3] ? `.${claude[3]}` : ''}`
@@ -13,7 +13,7 @@ export function displayName(model: string, showLatest = false): string {
   const words = (family ? base.slice(family.length) : base).split('-').filter(Boolean)
     .map(word => /^v\d/.test(word) ? word : word[0]!.toUpperCase() + word.slice(1))
   const name = [...(family ? [families[family]] : []), ...words].join(' ')
-  return tag === 'latest' && !showLatest ? name : `${name} (${tag})`
+  return tag === 'latest' ? name : `${name} (${tag})`
 }
 
 export function isChatModel(capabilities: unknown): boolean {
@@ -30,33 +30,50 @@ export function canonicalModel(name: string): string {
   return name.replace(/:latest$/, '')
 }
 
-export function modelLabel(model: Pick<OllamaModel, 'name' | 'isCloud'>): string {
-  const label = displayName(model.name, model.name.endsWith(':latest-cloud'))
-  return model.isCloud ? `${label} Cloud` : label
+type Choice = Pick<OllamaModel, 'name' | 'isCloud'>
+
+// A daemon can list the same cloud tag as the public catalog under a
+// different spelling, e.g. foo:latest-cloud, foo:cloud or a remote foo.
+function pickerName(model: Choice): string {
+  return canonicalModel(model.isCloud ? model.name.replace(/[:-]cloud$/, '') : model.name)
 }
 
-function recommendation(name: string): number {
-  const canonical = canonicalModel(name)
-  if (canonical === 'kimi-k3.1-pro:cloud') return 0
-  if (canonical === 'deepseek-v4.1-flash:cloud') return 1
+function recommendation(model: Choice): number {
+  if (!model.isCloud) return 2
+  const name = pickerName(model)
+  if (name === 'kimi-k3.1-pro') return 0
+  if (name === 'deepseek-v4.1-flash') return 1
   return 2
 }
 
-function compareModels(a: { name: string }, b: { name: string }): number {
-  return recommendation(a.name) - recommendation(b.name) || a.name.localeCompare(b.name)
-}
-
-export function modelChoices<T extends Pick<OllamaModel, 'name' | 'isCloud'>>(models: T[], selected?: string): T[] {
+export function modelChoices<T extends Choice>(models: T[], selected?: string): T[] {
   const choices = new Map<string, T>()
   for (const model of models) {
-    const key = `${model.isCloud}:${canonicalModel(model.name)}`
+    const key = `${model.isCloud}:${pickerName(model)}`
     const previous = choices.get(key)
     // Keep the selected spelling. Otherwise prefer the bare name over :latest.
     if (!previous || model.name === selected || (previous.name !== selected && model.name.length < previous.name.length)) {
       choices.set(key, model)
     }
   }
-  return [...choices.values()].sort(compareModels)
+  return [...choices.values()].sort((a, b) => recommendation(a) - recommendation(b) || a.name.localeCompare(b.name))
+}
+
+export function modelOptions(rows: Choice[], selected?: string, showVersions = true) {
+  const cloud = new Set(rows.filter(row => row.isCloud).map(pickerName))
+  const options = []
+  for (const row of rows) {
+    const name = pickerName(row)
+    // Keep dated cloud releases searchable. The default list only needs
+    // them when selected or when there is no rolling tag for this model.
+    if (!showVersions && row.isCloud && row.name !== selected) {
+      const dated = /^(.+):(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.exec(name)
+      if (dated && cloud.has(dated[1]!)) continue
+    }
+    const source = row.isCloud ? ' Cloud' : cloud.has(name) ? ' Local' : ''
+    options.push({ value: row.name, label: displayName(name) + source })
+  }
+  return options
 }
 
 // A local daemon may list only names. The hosted catalog also supplies

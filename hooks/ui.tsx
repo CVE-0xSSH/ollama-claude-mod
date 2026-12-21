@@ -4,7 +4,7 @@ import type { route } from './settings'
 import { chevronSvg } from './icons'
 import { pickerMenu } from './menu'
 import type { Menu } from './menu'
-import { displayName, modelChoices, modelLabel } from './catalog'
+import { displayName, modelChoices, modelOptions } from './catalog'
 
 const HELD_OFF = 'Claude answered instead of Ollama because your organization hasn’t approved this plugin. Ask an administrator to enable it in managed settings.'
 
@@ -126,14 +126,15 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   function modelControl(label?: string) {
     const searchable = !isDesktop || openRow === 'model'
     const rows = isDesktop || openRow === 'model' ? modelChoices(state.models, model) : selected ? [selected] : []
+    const options = modelOptions(rows, model, searchable && (isDesktop || !!state.openMenu?.query?.trim()))
     // Desktop rejects the entire bar if a Select has more than 64 options.
     const limit = selectLimit - (selected ? 0 : 1)
-    const overflow = !searchable && rows.length > limit
+    const overflow = !searchable && (options.length > limit || options.length < rows.length)
     if (overflow) {
-      rows.length = limit - 1
-      if (selected && !rows.includes(selected)) rows[rows.length - 1] = selected
+      const current = options.find(one => one.value === model)
+      options.length = Math.min(options.length, limit - 1)
+      if (current && !options.includes(current)) options[options.length - 1] = current
     }
-    const options = rows.map(one => ({ value: one.name, label: modelLabel(one) }))
     if (!model) options.unshift({ value: '', label: 'Choose model' })
     else if (!selected) {
       const checked = window || state.connectionIssue || state.models.length
