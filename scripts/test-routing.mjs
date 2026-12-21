@@ -171,6 +171,26 @@ async function testWebSearch() {
   requests.length = 0
 }
 
+async function testAgentRefresh() {
+  requests.length = 0
+  const session = await chat(['/ollama off', 'baseline', '/ollama model before:cloud', '/ollama subagent', 'before',
+    '/reload-plugins', '/ollama model after:cloud', '/ollama subagent', 'after', '/reload-plugins', '/ollama off', 'off'],
+    { shortThreads: true })
+  await chat(['/ollama model resumed:cloud', '/ollama subagent', 'resumed'], { shortThreads: true, resume: session })
+  assert.deepEqual(routes(), Array(5).fill('Claude'))
+  const [original, before, after, off, resumed] = requests.map(({ body }) => body.tools?.find(tool => tool.name === 'Agent'))
+  assert.deepEqual(off, original)
+  for (const [tool, model] of [[before, 'before'], [after, 'after'], [resumed, 'resumed']]) {
+    assert.ok(tool.description.includes(`"${model}:cloud"`))
+    assert.equal(tool.description.split('New subagents are configured').length, 2)
+    assert.ok(tool.description.endsWith(original.description))
+    assert.deepEqual(tool.input_schema, original.input_schema)
+  }
+  // On a change the host must supply the tools even when the mod has no
+  // in-memory template after /reload-plugins.
+  assert.notEqual(requests[2].body.thread?.type, 'continue')
+}
+
 try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -213,6 +233,7 @@ try {
   // Without a parent ID a side chat starts Off, even when new chats use Full.
   await chat(['side', '/ollama model side:cloud', 'switch'], { resume: await copy(), side: true })
   assert.deepEqual(routes(), ['Claude', 'side:cloud'])
+  await testAgentRefresh()
   console.log('CLI routing passed')
 } finally {
   server.close()

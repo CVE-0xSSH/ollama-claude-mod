@@ -7,7 +7,7 @@ import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, r
 import { modeLabels, renderUI, renderWelcome } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
-import { connectionAddress } from './route'
+import { agentDescription, connectionAddress } from './route'
 import { pickerMenu } from './menu'
 import { modelChoices, modelOptions } from './catalog'
 
@@ -112,6 +112,7 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   if (prepared?.info instanceof Error) throw prepared.info
   const saved = await saveChat($, id, patch.model ? { ...patch, enabled: true, mode: 'full' } : patch, chat)
   if (('enabled' in patch || patch.model) && id === await $.session.id()) {
+    if (saved.route.worker !== chat.route.worker) $.ui.invalidate('tool.describe')
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
   }
@@ -168,6 +169,15 @@ let launched: boolean | undefined
 const isLaunched = async ($: EngineInterface) => launched ??= await usesOllamaLauncher($)
 
 export const register: Register = on => {
+  // Let Claude Code send fresh tools when the target changes, even after
+  // a reload or resume has discarded the in-memory request template.
+  on('tool.describe', { tool: 'Agent' }, async ($, e, next) => {
+    const result = await next(e)
+    if (e.provider.plugin !== 'engine' || await isLaunched($)) return result
+    const { route: { worker } } = await getChat($, 'cached')
+    return { ...result, description: agentDescription(result.description, worker), breakPromptCache: true }
+  })
+
   on('session.start', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })
