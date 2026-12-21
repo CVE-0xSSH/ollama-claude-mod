@@ -836,6 +836,17 @@ test('a terminal mode menu opened while a prompt is pending stays open', async (
   await ui.unmount()
 })
 
+test('Desktop keeps a saved cloud version selected when the daemon lists its remote alias', async ($, on) => {
+  const model = 'flash:1017-cloud'
+  const models = ['flash:cloud', 'flash:1017'].map(name => ({ ...initial.models[0]!, name, isCloud: true }))
+  setup(on, { ...initial, settingsOpen: true, models, preferences: { ...initial.preferences, model } }, 'claude-desktop')
+  const ui = await mount($)
+  expect((await ui.find({ key: 'model' }))?.props).toMatchObject({ value: model, options: [
+    { value: model, label: 'Flash (1017) Cloud' }, { value: 'flash:cloud', label: 'Flash Cloud' },
+  ] })
+  await ui.unmount()
+})
+
 test('the Desktop select fits 64 options and keeps a missing selection when the catalog overflows', async ($, on) => {
   const models = Array.from({ length: 64 }, (_, i) => ({ ...initial.models[0]!, name: `model-${i}` }))
   const f = setup(on, { ...initial, settingsOpen: true, models, preferences: { ...initial.preferences, model: 'model-0' } }, 'claude-desktop')

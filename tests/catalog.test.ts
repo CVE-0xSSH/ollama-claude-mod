@@ -31,6 +31,11 @@ test('search exposes dated cloud releases alongside the rolling version', () => 
   expect(hiddenVersions).toBe(true)
   expect(options.map(row => row.value)).toEqual(['flash:1017-cloud', 'flash:20b-cloud', 'flash:cloud', 'local:1214', 'pro:0813-cloud'])
   expect(modelOptions(models).options).toHaveLength(models.length)
+  const versions = (selected: string, isCloud: boolean) =>
+    modelOptions([model('flash:cloud'), { name: 'flash:1017', isCloud }], selected, false).options.map(row => row.value)
+  expect(versions('flash:1017-cloud', true)).toContain('flash:1017-cloud')
+  expect(versions('flash:1017', true)).toContain('flash:1017')
+  expect(versions('flash:1017-cloud', false)).not.toContain('flash:1017-cloud')
 })
 
 test('available recommendations lead the picker with friendly labels and no invented models', () => {

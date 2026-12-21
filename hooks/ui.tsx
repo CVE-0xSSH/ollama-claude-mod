@@ -141,20 +141,19 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const warning = state.routingWarning
   function modelControl(label?: string) {
     const value = modelForMode(preferences, 'full')
-    const choice = value === model ? selected : state.models.find(row => row.name === value)
     const searchable = !isDesktop || openRow === 'model'
-    const rows = isDesktop || openRow === 'model' ? state.models : choice ? [choice] : []
+    const rows = isTerminal && openRow !== 'model' && selected?.name === value ? [selected] : state.models
     const { options, hiddenVersions } = modelOptions(rows, value, searchable && (isDesktop || !!state.openMenu?.query?.trim()))
+    const current = options.find(one => one.value === value)
     // Desktop rejects the entire bar if a Select has more than 64 options.
-    const limit = selectLimit - (choice ? 0 : 1)
+    const limit = selectLimit - (current ? 0 : 1)
     const overflow = !searchable && (options.length > limit || hiddenVersions)
     if (overflow) {
-      const current = options.find(one => one.value === value)
       options.splice(limit - 1)
       if (current && !options.includes(current)) options[options.length - 1] = current
     }
     if (!value) options.unshift({ value: '', label: 'Choose model' })
-    else if (!choice) {
+    else if (!current) {
       const checked = window?.model === value || state.connectionIssue || state.models.length
       options.unshift({ value, label: checked ? `${value} (unavailable)` : value })
     }
