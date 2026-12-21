@@ -181,6 +181,8 @@ test('the Agent description follows model changes on short continuations and res
     ['switch', 'subagent', 'qwen3.5:4b'],
     ['off', 'off', 'qwen3.5:4b'],
     ['full', 'full', 'second'],
+    ['same-worker', 'subagent', 'second'],
+    ['full-again', 'full', 'second'],
     ['native', 'off', 'second'],
   ] as const) {
     f.preferences.enabled = mode !== 'off'
@@ -199,7 +201,11 @@ test('the Agent description follows model changes on short continuations and res
       expect(sent.system).toContain('Second')
       expect(sent.system).not.toContain('Opus')
     }
-    if (turnId === 'native') expect(sent.system).toBe(system)
+    if (turnId === 'same-worker' || turnId === 'native') {
+      expect(f.sent.at(-1)?.url).toBe(native)
+      expect(sent.thread).toEqual({ type: 'create' })
+      expect(sent.system).toBe(system)
+    }
   }
 })
 
