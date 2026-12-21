@@ -14,9 +14,9 @@ claude plugin install ollama --marketplace ollama/ollama-claude-code
 
 ## Usage
 
-In the terminal, run `/model` to choose an Ollama model or open Claude’s model list. Use `/ollama model` for just the Ollama models in the terminal or Claude Desktop.
+Run `/ollama model MODEL` to start using that model in **Full** mode. To browse local and cloud models, run `/ollama model` or click the model name in the Ollama bar or terminal welcome header.
 
-Choosing an Ollama model turns on **Full** for the chat and its subagents. Click the model name in the Ollama bar or the terminal welcome header to change it. To keep Claude in the main chat, switch to `/ollama subagent`.
+Choosing a model in the picker also turns on **Full** for the chat and its subagents. To keep Claude in the main chat, switch to `/ollama subagent`.
 
 Switch modes in the Ollama bar or with a command.
 
@@ -30,7 +30,7 @@ By default, **Subagents** uses Inkling 2 Small and **Full** uses Kimi K3.1 Pro. 
 
 When an Ollama model calls WebSearch, the search also runs through Ollama. Searches with domain allowlists or blocklists fail because Ollama cannot enforce those filters.
 
-In the terminal, type to filter models and versions, use ↑ and ↓ to move, and press Enter to select or Esc to cancel. Use `/ollama model MODEL` to select a model by name. Open settings with `/ollama` or **…** in the bar.
+In the terminal, type to filter models and versions, use ↑ and ↓ to move, and press Enter to select or Esc to cancel. Open settings with `/ollama` or **…** in the bar.
 
 Each chat remembers its mode, model, effort and Ollama address from the first turn. Changing the mode, model or effort also sets the defaults for new chats. Changing **Advanced → Ollama address** affects only the current chat. New chats use the address saved by earlier versions, then `OLLAMA_HOST`, then localhost.
 
