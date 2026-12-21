@@ -46,8 +46,8 @@ function recommendation(model: Choice): number {
   return 2
 }
 
-export function modelChoices<T extends Choice>(models: T[], selected?: string): T[] {
-  const choices = new Map<string, T>()
+export function modelOptions(models: Choice[], selected?: string, showVersions = true) {
+  const choices = new Map<string, Choice>()
   for (const model of models) {
     const key = `${model.isCloud}:${pickerName(model)}`
     const previous = choices.get(key)
@@ -56,10 +56,8 @@ export function modelChoices<T extends Choice>(models: T[], selected?: string): 
       choices.set(key, model)
     }
   }
-  return [...choices.values()].sort((a, b) => recommendation(a) - recommendation(b) || a.name.localeCompare(b.name))
-}
+  const rows = [...choices.values()].sort((a, b) => recommendation(a) - recommendation(b) || a.name.localeCompare(b.name))
 
-export function modelOptions(rows: Choice[], selected?: string, showVersions = true) {
   const cloud = new Set(rows.filter(row => row.isCloud).map(pickerName))
   const options = []
   for (const row of rows) {
@@ -73,7 +71,7 @@ export function modelOptions(rows: Choice[], selected?: string, showVersions = t
     const source = row.isCloud ? ' Cloud' : cloud.has(name) ? ' Local' : ''
     options.push({ value: row.name, label: displayName(name) + source })
   }
-  return options
+  return { options, hiddenVersions: options.length < rows.length }
 }
 
 // A local daemon may list only names. The hosted catalog also supplies

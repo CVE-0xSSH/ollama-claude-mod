@@ -9,7 +9,7 @@ import { executionCompact, executionComplete, executionFetch, executionSpawn, ex
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress, modelReference } from './route'
 import { pickerMenu } from './menu'
-import { modelChoices, modelOptions } from './catalog'
+import { modelOptions } from './catalog'
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : 'Could not save this change. Try again.'
@@ -82,21 +82,16 @@ async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | '
 
 // A command leaves the keyboard in the composer. Only a pane can request
 // focus on open, so the terminal picker gets its own search field.
-async function openModelPicker($: EngineInterface) {
+async function showTerminalModels($: EngineInterface, owner?: string) {
+  if (owner !== undefined && await $.session.id() !== owner) return
   await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null, pickerQuery: '' }))
   const opened = await $.ui.open({ id: 'ollama-model', title: 'Ollama models', focus: true, closeOnEscape: true, rows: 12 }).catch(() => undefined)
   if (!opened?.isPlaced) {
     // An unplaced pane can otherwise appear later on a different surface.
     await $.ui.close({ id: 'ollama-model' }).catch(() => undefined)
-    return false
+    return openSettings($, 'model')
   }
   void refresh($, 'picker').catch(() => undefined)
-  return true
-}
-
-async function showTerminalModels($: EngineInterface, owner: string) {
-  if (await $.session.id() !== owner) return
-  if (!await openModelPicker($)) await openSettings($, 'model')
 }
 
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string) {
@@ -110,7 +105,7 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   if (id !== await $.session.id() || selection && selection !== selectionVersion) return getChat($, 'cached')
   if (prepared?.info instanceof Error) throw prepared.info
   const saved = await saveChat($, id, patch.model ? { ...patch, enabled: true, mode: 'full' } : patch, chat)
-  if (('enabled' in patch || patch.model) && id === await $.session.id()) {
+  if (selection !== undefined && id === await $.session.id()) {
     if (saved.route.worker !== chat.route.worker) $.ui.invalidate('tool.describe')
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
@@ -237,8 +232,8 @@ export const register: Register = on => {
       const [command, ...rest] = e.args.trim().split(/\s+/)
       if (!command || (command === 'model' && !rest.length)) {
         const surface = await commandSurface($)
-        if (command === 'model' && surface === 'terminal' && await openModelPicker($)) return {}
-        await openSettings($, surface === 'desktop' ? 'desktop' : command === 'model' ? 'model' : 'settings')
+        if (command === 'model' && surface === 'terminal') await showTerminalModels($)
+        else await openSettings($, surface === 'desktop' ? 'desktop' : command === 'model' ? 'model' : 'settings')
         return {}
       }
       let saved
@@ -300,7 +295,7 @@ export const register: Register = on => {
     const state = await getChat($, 'cached')
     const { model } = state.route
     const query = state.pickerQuery
-    const options = modelOptions(modelChoices(state.models, model), model, !!query?.trim())
+    const { options } = modelOptions(state.models, model, !!query?.trim())
     return pickerMenu($, e, { key: 'model', query }, { key: 'model', label: 'Ollama · Full', value: model, options, searchable: true,
       onSelect: model => change($, { model }, state.owner),
     }, async openMenu => {
