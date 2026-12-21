@@ -17,6 +17,46 @@ function fixture(options: { key?: string; capabilities?: string[]; efforts?: (st
 }
 const local = { base: 'http://localhost:11434', key: '' }
 const body = { model: 'claude-native', messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'custom', input_schema: {} }] }
+const opus = 'You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026.'
+const sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const identity = 'You are Qwen3.5 (4b) (model ID "qwen3.5:4b"), running through Ollama in Claude Code.'
+
+test('system instructions use the current model and quoted text is unchanged', async () => {
+  const system = `Keep this. ${sdk} Keep this too.\n${opus}`
+  const messages = [{ role: 'user', content: system }, { role: 'assistant', content: opus }]
+  const native = { ...body, system, messages }
+  for (const model of ['qwen3.5:4b', 'another:cloud']) {
+    const request = await prepareRequest(fixture().engine, native, model, undefined, local)
+    const sent = JSON.parse(String(request.init.body))
+    expect(sent.system).toContain(`"${model}"`)
+    expect(sent.system).not.toMatch(/Claude agent|Opus|knowledge cutoff/)
+    expect(sent.system).toContain('Keep this too.')
+    expect(sent.messages).toEqual(messages)
+  }
+})
+
+test('rewrite the host reminder on the first user row and preserve the original transcript', async () => {
+  const text = (text: string) => ({ type: 'text', text })
+  const reminder = (value: string) => text(`<system-reminder>\n${value}\n</system-reminder>`)
+  const env = reminder('# Environment\nWorking directory: /project')
+  const prefix = [env, reminder('Other context')]
+  const quote = reminder(opus)
+  const messages = [
+    { role: 'system', content: [text(opus)] },
+    { role: 'user', content: [...prefix, quote, text('Explain this'), quote] },
+    { role: 'assistant', content: opus },
+    { role: 'user', content: [env, quote, { type: 'tool_result', content: [text(opus)] }] },
+  ]
+  const native = { ...body, system: [text(sdk)], messages }
+  const original = structuredClone(native)
+  const request = await prepareRequest(fixture().engine, native, 'qwen3.5:4b', undefined, local)
+  const sent = JSON.parse(String(request.init.body))
+  expect(sent.system).toEqual([text(identity)])
+  expect(sent.messages[0].content).toEqual([text(identity)])
+  expect(sent.messages[1].content).toEqual([...prefix, reminder(identity), text('Explain this'), quote])
+  expect(sent.messages.slice(2)).toEqual(messages.slice(2))
+  expect(native).toEqual(original)
+})
 
 test('only the exact HTTPS Ollama cloud origin receives the configured API key', async () => {
   const cloud = fixture({ key: 'cloud-key' })

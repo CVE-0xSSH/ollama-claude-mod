@@ -1,4 +1,5 @@
 import type { Effort, OllamaModel, Thinking } from '../types'
+import { displayName } from './catalog'
 
 const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 
@@ -121,16 +122,55 @@ export function textOnlyMessages(messages: Message[] | undefined): Message[] | u
   })
 }
 
+// Keep model names from a custom server confined to identifiers in prompt text.
+export function modelReference(model: string): string {
+  return /^\w[\w.:/-]*$/.test(model) ? `${displayName(model)} (model ID "${model}")` : 'an Ollama model'
+}
+
+const claudeAgent = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const claudeIdentity = /^You are powered by the model named [^\r\n]+?\. The exact model ID is claude-[\w.-]+(?:\[1m\])?\.(?: Assistant knowledge cutoff is [A-Za-z]+ \d{4}\.)?$/gm
+
+// Desktop sends the environment as a system message. When rebuilding a thread
+// from the API transcript, it becomes a series of reminders on the first user row.
+function ollamaIdentity(body: Body, model: string) {
+  const identity = `You are ${modelReference(model)}, running through Ollama in Claude Code.`
+  const rewrite = (text: string) => text.replaceAll(claudeAgent, identity).replace(claudeIdentity, identity)
+  const systemBlock = (block: Block) => block.type === 'text' && typeof block.text === 'string'
+    ? { ...block, text: rewrite(block.text) } : block
+  // The leading billing block changes each turn and would invalidate the cache prefix.
+  const system = typeof body.system === 'string' ? rewrite(body.system)
+    : body.system?.filter(block => !block.text?.startsWith('x-anthropic-billing-header:')).map(systemBlock)
+  const firstUser = body.messages?.findIndex(message => message.role === 'user')
+  const messages = body.messages?.map((message, index) => {
+    const { role, content } = message
+    if (role === 'system') return { ...message, content: typeof content === 'string' ? rewrite(content) : content.map(systemBlock) }
+    if (index !== firstUser || !Array.isArray(content)) return message
+    // Only the leading reminder group belongs to the host. A user can
+    // quote the same reminder later in the message.
+    let environment = false
+    let updated: Block[] | undefined
+    for (const [i, block] of content.entries()) {
+      if (block.type !== 'text' || typeof block.text !== 'string') break
+      const reminder = /^<system-reminder>(.*)<\/system-reminder>$/s.exec(block.text)?.[1]?.trim()
+      if (reminder === undefined) break
+      if (reminder.startsWith('# Environment\n')) environment = true
+      if (!updated && !reminder.includes('\n') && reminder.match(claudeIdentity)) {
+        updated = content.with(i, { ...block, text: block.text.replace(reminder, identity) })
+      }
+      if (environment && updated) return { ...message, content: updated }
+    }
+    return message
+  })
+  return { system, messages }
+}
+
 export function toOllamaBody(body: Body, model: string, thinking?: Thinking): string {
   // Ollama 0.40.16 supports web search; other server tools need Anthropic.
   const tools = body.tools?.filter(tool => tool.input_schema !== undefined || tool.type.startsWith('web_search'))
-  // This leading billing block changes each turn and would invalidate the
-  // whole Ollama cache prefix. Keep the rest of the system prompt intact.
-  const system = Array.isArray(body.system) ? body.system.filter(block => !block.text?.startsWith('x-anthropic-billing-header:')) : body.system
   // Ollama's explicit thinking switch takes precedence over named effort.
   const switched = thinking === 'off' ? { thinking: { type: 'disabled' } } : thinking === 'on' ? { thinking: { type: 'enabled' } } : {}
 
-  return JSON.stringify({ ...body, model, tools, system, ...switched })
+  return JSON.stringify({ ...body, model, tools, ...ollamaIdentity(body, model), ...switched })
 }
 
 // Claude rejects unsigned thinking and empty assistant turns in the history.

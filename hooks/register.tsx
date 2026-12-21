@@ -7,7 +7,7 @@ import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, r
 import { modeLabels, renderUI } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
-import { connectionAddress } from './route'
+import { connectionAddress, modelReference } from './route'
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : 'Could not save this change. Try again.'
@@ -87,6 +87,7 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   if (prepared?.info instanceof Error) throw prepared.info
   const saved = await saveChat($, id, patch, chat)
   if (('enabled' in patch || patch.model) && id === await $.session.id()) {
+    if (saved.route.worker !== chat.route.worker) $.ui.invalidate('tool.describe')
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
   }
@@ -143,6 +144,19 @@ let launched: boolean | undefined
 const isLaunched = async ($: EngineInterface) => launched ??= await usesOllamaLauncher($)
 
 export const register: Register = on => {
+  // Claude Code caches this description. On resume it can have a different
+  // one on record, including an Ollama description when the chat is now Off.
+  let described: { owner: string; worker: string } | undefined
+  on('tool.describe', { tool: 'Agent' }, async ($, e, next) => {
+    const result = await next(e)
+    if (e.provider.plugin !== 'engine' || await isLaunched($)) return result
+    const { owner, route: { worker } } = await getChat($, 'cached')
+    const changed = !described || described.owner !== owner || described.worker !== worker
+    described = { owner, worker }
+    const note = worker ? `New subagents are configured to use ${modelReference(worker)} through Ollama. The model argument still takes Claude Code aliases.\n\n` : ''
+    return { ...result, description: note + result.description, breakPromptCache: changed || result.breakPromptCache }
+  })
+
   on('session.start', async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     await $.command.register({ name: 'ollama', description: 'Configure Ollama for this chat', argumentHint: '[model [MODEL] | full | subagent | off]', immediate: true })

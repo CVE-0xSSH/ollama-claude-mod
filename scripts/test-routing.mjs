@@ -12,6 +12,7 @@ import { gunzipSync } from 'node:zlib'
 const home = await mkdtemp(join(tmpdir(), 'ollama-routing-'))
 const requests = []
 const routes = () => requests.map(request => request.provider)
+const agent = body => body.tools?.find(tool => tool.name === 'Agent')
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -115,8 +116,12 @@ async function testModeSwitches() {
   assert.deepEqual(conversation.map(m => m.role), ['user', 'assistant', 'user'])
   assert.match(JSON.stringify(conversation[0]), /before-switch/)
   assert.match(JSON.stringify(conversation[2]), /after-switch/)
-  assert.ok(second.system.length && second.tools.some(tool => tool.name === 'Agent'))
+  assert.ok(second.system.length && agent(second).description.includes(kimi))
   for (let i = 2; i < requests.length; i += 3) {
+    const tool = agent(requests[i].body)
+    const worker = requests[i + 1].provider
+    if (worker === 'Claude') assert.deepEqual(tool, agent(requests[0].body))
+    else assert.ok(tool.description.includes(worker))
     const result = requests[i + 2].body.messages.findLast(m => m.role === 'user').content
     const results = result.filter(block => block.type === 'tool_result')
     assert.equal(results.length, 1)
@@ -125,6 +130,21 @@ async function testModeSwitches() {
     assert.ok(!results[0].is_error)
   }
   requests.length = 0
+}
+
+async function testAgentRefresh() {
+  requests.length = 0
+  const session = await chat(['/ollama off', 'baseline', 'steady', '/ollama model before:cloud', '/ollama subagent', 'before',
+    '/reload-plugins', '/ollama model after:cloud', '/ollama subagent', 'after', '/reload-plugins', '/ollama off', 'off'],
+    { shortThreads: true })
+  await chat(['/ollama model resumed:cloud', '/ollama subagent', 'resumed'], { shortThreads: true, resume: session })
+  const [original, steady, before, after, off, resumed] = requests.map(({ body }) => agent(body))
+  if (requests[0].body.thread) assert.equal(steady, undefined)
+  assert.deepEqual(off, original)
+  for (const [tool, model] of [[before, 'before'], [after, 'after'], [resumed, 'resumed']]) {
+    assert.ok(tool.description.includes(`"${model}:cloud"`))
+    assert.ok(tool.description.endsWith(original.description))
+  }
 }
 
 try {
@@ -168,6 +188,7 @@ try {
   // Without a parent ID a side chat starts Off, even when new chats use Full.
   await chat(['side', '/ollama model side:cloud', '/ollama full', 'switch'], { resume: await copy(), side: true })
   assert.deepEqual(routes(), ['Claude', 'side:cloud'])
+  await testAgentRefresh()
   console.log('CLI routing passed')
 } finally {
   server.close()
