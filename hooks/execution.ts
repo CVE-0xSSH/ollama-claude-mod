@@ -306,9 +306,8 @@ export async function executionCompact($: EngineInterface, e: Parameters<Hook<'s
   try {
     const result = await next(e)
     // Compaction can keep the last reply's UUID while replacing its entire prefix.
-    // Native entries already contain only the template and delegation setting.
-    if (e.trigger !== 'precompute' && result.messages && previous?.ollama && history.get(key) === previous) {
-      history.set(key, templateOnly(previous.request, true, previous.subagentModel))
+    if (e.trigger !== 'precompute' && result.messages && previous && history.get(key) === previous) {
+      history.set(key, templateOnly(previous.request, previous.ollama, previous.subagentModel))
     }
     return result
   } finally {
