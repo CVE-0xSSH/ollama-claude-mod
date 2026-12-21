@@ -1,7 +1,7 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
-import type { OllamaModel, Thinking, WorkerRoute } from '../types'
+import type { Mode, OllamaModel, Thinking, WorkerRoute } from '../types'
 import { route } from './settings'
-import { getChat, readView, updateView } from './runtime'
+import { getChat, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
@@ -31,7 +31,7 @@ type Run = {
   worker?: boolean
   previousWorker?: WorkerRoute
   ollamaThread?: boolean
-  passthrough?: boolean
+  mode?: Mode | 'off'
   request?: 'pending' | 'accepted'
   requestId?: string
   routing?: 'confirmed' | 'missed'
@@ -50,6 +50,8 @@ const compactions = new Map<string, Run>()
 const history = new Map<string, HistoryEntry>()
 let noticeRevision = 0
 const MAIN = 'main'
+const BLOCKED = 'Ollama Full mode blocks background requests to Claude.'
+const UNKNOWN_ROUTE = 'Could not confirm the Ollama settings for this chat. Check the settings and retry.'
 const OUTSIDE_STEP = 'Cannot verify this model outside an active inference step. Choose a Claude model with /model.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
@@ -172,15 +174,13 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   const sessionId = await $.session.id()
   const view = await getChat($, 'pin').catch(() => undefined)
   if (view?.owner !== sessionId) {
-    return { sessionId, stepModel, worker, model: '',
-      failure: 'Could not confirm the Ollama settings for this chat. Check the settings and retry.' }
+    return { sessionId, stepModel, worker, model: '', failure: UNKNOWN_ROUTE }
   }
   const { mode, main, worker: workerModel } = view.route
   const model = worker ? workerModel : main
   const effort = worker ? view.preferences.subagentEffort : view.preferences.fullEffort
   const run: Run = {
-    sessionId, stepModel, model, effort, worker,
-    passthrough: mode === 'off',
+    sessionId, stepModel, model, effort, worker, mode,
     ollamaThread: !worker && (history.get(historyKey(sessionId, MAIN))?.ollama ?? view.ollamaThread),
     previousWorker: agentId ? view.workers?.find(w => w.agentId === agentId) : undefined,
     previousConnectionIssue: view.connectionIssue,
@@ -397,6 +397,23 @@ function workerRouteChanged(run: Run): boolean {
   return !!previous && (previous.model !== run.model || previous.endpoint !== run.connection?.base)
 }
 
+// Titles can precede the first step, and suggestions can outlive the last.
+// Between steps, a tool still belongs to the turn that requested it, even
+// after a change of mode. Never use a blank UI as evidence that Full is off.
+async function backgroundRoute($: EngineInterface, loop: string) {
+  const { owner, route, workers, ollamaThread } = await getChat($)
+  const turnId = history.get(historyKey(owner, MAIN))?.turnId
+  const turn = loop !== MAIN ? agents.get(loop) : turnId ? turns.get(turnId) : undefined
+  const mode = turn?.mode === 'full' ? 'full' : route.mode
+  return { mode, turn, workers, ollamaThread }
+}
+
+export async function blockBackground($: EngineInterface, loop = MAIN) {
+  const run = inFlight.get(loop)
+  const mode = run ? run.mode : (await backgroundRoute($, loop)).mode
+  return !mode || mode === 'full'
+}
+
 // A thrown hook can let the host continue with the original request.
 // Check the fields used to classify requests before touching either route.
 function messageBody(raw: string, passthrough = false): Body | undefined {
@@ -418,8 +435,10 @@ function messageBody(raw: string, passthrough = false): Body | undefined {
 }
 
 export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetch[2]) {
-  if (next.origin.plugin !== 'engine' || !/\/v1\/messages(?:\?|$)/.test(e.url) || typeof e.init?.body !== 'string') return next(e)
-  const headers = Object.fromEntries(Object.entries(e.init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]))
+  if (next.origin.plugin !== 'engine') return next(e)
+  const path = /\/v1\/messages(?:\/(.*))?$/.exec(new URL(e.url).pathname)
+  if (!path) return next(e)
+  const headers = Object.fromEntries(Object.entries(e.init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]))
   const agent = headers['x-claude-code-agent-id']
   const loop = agent || (headers['x-claude-code-agent-type'] ? forkedLoop() : MAIN)
   // A custom provider can omit the compaction header. Match the active
@@ -433,9 +452,13 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   if (ambiguous && [...compactions.values()].some(r => r.model || r.failure)) {
     return { deny: 'Cannot match this compaction to one conversation. Retry when the other compaction finishes.' }
   }
-  const idle = !run ? await readView($).catch(() => undefined) : undefined
-  const passthrough = run ? run.passthrough && !run.previousWorker && !run.ollamaThread
-    : idle?.preferences.enabled === false && !idle.ollamaThread && !idle.workers?.length && !!loop
+  const idle = !run ? await backgroundRoute($, loop).catch(() => undefined) : undefined
+  const mode = run?.mode ?? idle?.mode
+  if (!mode) return { deny: UNKNOWN_ROUTE }
+  // Token counts and opaque bodies can also carry the entire conversation.
+  if (path[1] || typeof e.init?.body !== 'string') return mode === 'full' ? { deny: BLOCKED } : next(e)
+  const passthrough = mode === 'off' && (run ? !run.previousWorker && !run.ollamaThread
+    : !idle?.ollamaThread && !idle?.workers?.length && !!loop)
   // The wire model can differ from the step, especially during compaction.
   const body = messageBody(e.init.body, passthrough)
   if (!body) {
@@ -446,6 +469,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   async function nativeRequest(request: Body, rewrite = false): ReturnType<Fetch[2]> {
     const { model } = request
     if (!model || model === 'default') return { deny: CHOOSE_NATIVE }
+    if (mode === 'full') return { deny: BLOCKED }
     if (!await allowNativeModel($, e.url, model).catch(() => false)) {
       return { deny: !run ? OUTSIDE_STEP : compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
     }
@@ -471,12 +495,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const search = !compacting && !body.thread && tools.length === 1 && tool?.name === 'web_search' &&
     tool.type?.startsWith('web_search_') && tool.input_schema === undefined
   if (search && !run) {
-    if (loop === MAIN) {
-      const sessionId = idle?.owner ?? await $.session.id().catch(() => undefined)
-      if (!sessionId) return { deny: 'Cannot verify the chat for this web search.' }
-      const turnId = history.get(historyKey(sessionId, MAIN))?.turnId
-      if (turnId) run = turns.get(turnId)
-    } else run = agents.get(loop)
+    run = idle?.turn
     if (run?.retired || next.signal.aborted) return { deny: 'Request cancelled.' }
   }
   // Even in Off, a later switch to Full needs the main thread's system
