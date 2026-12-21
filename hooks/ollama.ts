@@ -4,7 +4,6 @@ import { connectionAddress, parseShow, shortName, textOnlyMessages, toOllamaBody
 import { CLOUD_CATALOG, isChatModel, isCloudModel, mergeModels, tagModels } from './catalog'
 
 export type Connection = Readonly<{ base: string; key: string }>
-const CONNECTION_KEY = 'connection-v1'
 
 export class OllamaRequestError extends Error {
   constructor(message: string, readonly response: HttpResponse) { super(message) }
@@ -19,21 +18,15 @@ export class OllamaConnectionError extends Error {
   }
 }
 
-export async function getConnection($: EngineInterface): Promise<Connection> {
-  const saved = await $.store.get(CONNECTION_KEY)
-  if (saved !== undefined && (typeof saved !== 'string' || !saved)) {
+export async function getConnection($: EngineInterface, endpoint: string): Promise<Connection> {
+  if (!endpoint) {
     throw new Error('The saved Ollama address is invalid. Enter the address in Settings → Advanced.')
   }
-  const base = connectionAddress(saved ?? await $.env.get('OLLAMA_HOST') ?? '')
+  const base = connectionAddress(endpoint)
   // Existing cloud credentials are read from the environment only. They are
   // never copied into a chat record or sent to a custom endpoint.
   const key = base === 'https://ollama.com' ? await $.env.get('OLLAMA_API_KEY') ?? '' : ''
   return Object.freeze({ base, key })
-}
-
-export async function saveConnection($: EngineInterface, value: string): Promise<void> {
-  const base = connectionAddress(value)
-  await $.store.set(CONNECTION_KEY, base)
 }
 
 function headers(connection: Connection): Record<string, string> {

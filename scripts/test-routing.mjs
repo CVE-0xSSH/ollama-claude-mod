@@ -65,7 +65,7 @@ const server = createServer(async (req, res) => {
   res.end()
 })
 
-async function chat(prompts, { resume, parent, side, shortThreads, tools = 'Agent' } = {}) {
+async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent' } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
   const child = spawn('claude', ['-p', ...(shortThreads ? ['--plugin-dir', resolve('scripts/fixtures/threads')] : []),
     '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
@@ -77,7 +77,7 @@ async function chat(prompts, { resume, parent, side, shortThreads, tools = 'Agen
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
       CLAUDE_CODE_HOST_SESSION_ID: 'local_' + crypto.randomUUID(), CLAUDE_CODE_SIDE_CHAT: side ? '1' : undefined,
       CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS: parent,
-      ANTHROPIC_BASE_URL: url + '/native', ANTHROPIC_API_KEY: 'fixture', OLLAMA_HOST: url },
+      ANTHROPIC_BASE_URL: url + '/native', ANTHROPIC_API_KEY: 'fixture', OLLAMA_HOST: host ?? url },
   })
   const done = once(child, 'close')
   const submit = text => child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text },
@@ -136,6 +136,11 @@ async function testModeSwitches() {
   assert.match(JSON.stringify(conversation[0]), /before-switch/)
   assert.match(JSON.stringify(conversation[2]), /after-switch/)
   assert.ok(second.system.length && second.tools.some(tool => tool.name === 'Agent'))
+  // The first Off request after Full must restore the host's Agent tool,
+  // even when the continuation omitted the entire tool list.
+  const agent = body => body.tools.find(tool => tool.name === 'Agent')
+  assert.ok(agent(second).description.includes(kimi))
+  assert.deepEqual(agent(requests[5].body), agent(requests[0].body))
   for (let i = 2; i < requests.length; i += 3) {
     const result = requests[i + 2].body.messages.findLast(m => m.role === 'user').content
     const results = result.filter(block => block.type === 'tool_result')
@@ -170,6 +175,20 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   await testModeSwitches()
+  // The preceding chat left new chats Off. This one never opens /ollama.
+  const untouched = await chat(['private-native-turn'])
+  await chat(['/ollama full'])
+  await chat(['still-native'], { resume: untouched })
+  assert.deepEqual(routes(), ['Claude', 'Claude'])
+  requests.length = 0
+
+  // A fresh chat still gets Full. Resume it with an unreachable default server.
+  const routed = await chat(['first-ollama-turn'])
+  await chat(['/ollama off'])
+  await chat(['still-ollama'], { resume: routed, host: 'http://127.0.0.1:1' })
+  assert.deepEqual(routes(), ['kimi-k3.1-pro:cloud', 'kimi-k3.1-pro:cloud'])
+  requests.length = 0
+
   await testWebSearch()
   const parent = await chat(['/ollama off', 'one', '/reload-plugins', 'two', '/ollama model test:cloud',
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])

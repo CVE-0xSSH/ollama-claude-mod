@@ -1,5 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 import type { Mode, Thinking, Preferences, SavedPreferences } from '../types'
+import { connectionAddress } from './route'
 
 const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', full: 'kimi-k3.1-pro:cloud' }
 
@@ -25,6 +26,29 @@ const DEFAULTS_KEY = 'preference-defaults-v1'
 function key(sessionId: string): string {
   if (!sessionId) throw new Error('Chat preferences require a chat ID.')
   return `preferences:${encodeURIComponent(sessionId)}`
+}
+
+// Keep the address out of shared defaults and out of the preference envelope
+// understood by older releases. Only the normalized origin belongs on disk.
+function endpointKey(id: string) {
+  return `${key(id)}:endpoint`
+}
+
+function address(value: unknown): string {
+  // Only a missing record may inherit. Keep a broken address editable in the UI.
+  if (typeof value !== 'string' || !value.trim()) return ''
+  try { return connectionAddress(value) } catch { return '' }
+}
+
+export async function readEndpoint($: EngineInterface, id: string) {
+  const saved = await $.store.get(endpointKey(id))
+  return saved === undefined ? undefined : address(saved)
+}
+
+export async function defaultEndpoint($: EngineInterface) {
+  const legacy = await $.store.get('connection-v1')
+  if (legacy !== undefined) return address(legacy)
+  return address((await $.env.get('OLLAMA_HOST'))?.trim() || '127.0.0.1')
 }
 
 // Chat operations serialize locally; explicit saves also serialize publication
@@ -124,7 +148,21 @@ export async function readPreferences($: EngineInterface, sessionId: string, kno
   finally { release() }
 }
 
-export async function savePreferences($: EngineInterface, sessionId: string, patch: Partial<Preferences>, seed?: SavedPreferences): Promise<SavedPreferences> {
+// Establish the chat's starting route once, without publishing new defaults.
+// Recheck missing records under the same lock as explicit edits.
+export async function pinChat($: EngineInterface, id: string, seed: SavedPreferences, endpoint: string, editAddress = false) {
+  const release = await lock(key(id))
+  try {
+    const stored = await readStored($, id)
+    if (!stored) await $.store.set(key(id), { version: 2, value: seed })
+    const current = editAddress ? undefined : await readEndpoint($, id)
+    if (current === undefined && endpoint) await $.store.set(endpointKey(id), connectionAddress(endpoint))
+    return { preferences: stored ? chatPreferences(stored) : seed, endpoint: current ?? endpoint }
+  } finally { release() }
+}
+
+export async function savePreferences($: EngineInterface, sessionId: string, patch: Partial<Preferences>,
+  seed?: { preferences: SavedPreferences; endpoint: string }): Promise<SavedPreferences> {
   if (!object(patch) || Object.keys(patch).length === 0 || Object.keys(patch).some(field => !fields.includes(field as keyof Preferences))) {
     throw new Error('Invalid chat preference changes.')
   }
@@ -144,7 +182,8 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
     const defaults = await readDefaults($)
     const current = await readStored($, sessionId)
     if (!current) {
-      await $.store.set(chatKey, { version: 2, value: seed ?? defaults })
+      await $.store.set(chatKey, { version: 2, value: seed?.preferences ?? defaults })
+      if (seed?.endpoint) await $.store.set(endpointKey(sessionId), connectionAddress(seed.endpoint))
     } else if (mode && mode !== current.mode && !model && !current.model) {
       // Older chats can have two picks. Save the visible one before changing modes.
       const selected = current[current.mode]?.trim()

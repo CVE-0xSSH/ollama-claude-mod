@@ -4,10 +4,9 @@ import { discoverModels, getConnection, prepareRequest } from '../hooks/ollama'
 import { CLOUD_CATALOG } from '../hooks/catalog'
 
 type Sent = { url: string; init?: HttpInit }
-function fixture(options: { host?: string; key?: string; capabilities?: string[]; efforts?: (string | boolean)[]; defaultEffort?: string | boolean } = {}) {
+function fixture(options: { key?: string; capabilities?: string[]; efforts?: (string | boolean)[]; defaultEffort?: string | boolean } = {}) {
   const requests: Sent[] = []
   const engine = {
-    store: { get: async () => options.host },
     env: { get: async (name: string) => name === 'OLLAMA_API_KEY' ? options.key : undefined },
     http: { fetch: async (url: string, init?: HttpInit) => {
       requests.push({ url, init })
@@ -19,6 +18,19 @@ function fixture(options: { host?: string; key?: string; capabilities?: string[]
 const local = { base: 'http://localhost:11434', key: '' }
 const body = { model: 'claude-native', messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'custom', input_schema: {} }] }
 const opus = 'You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026.'
+const claudeAgent = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+
+test('a combined system prompt replaces both Claude identities and keeps the surrounding instructions', async () => {
+  const { engine } = fixture()
+  const system = `Keep this. ${claudeAgent} Keep this too.\n${opus}\nUse the tools.`
+  const native = { ...body, system, messages: [{ role: 'user', content: system }] }
+  const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
+  const sent = JSON.parse(String(request.init.body))
+  const identity = 'You are Qwen3.5 (4b) (model ID "qwen3.5:4b"), running through Ollama in Claude Code.'
+  expect(sent.system).toBe(`Keep this. ${identity} Keep this too.\n${identity}\nUse the tools.`)
+  expect(sent.messages).toEqual(native.messages)
+  expect(native.system).toBe(system)
+})
 
 test('only host identity text changes on the outgoing Ollama request', async () => {
   const { engine } = fixture()
@@ -32,7 +44,7 @@ test('only host identity text changes on the outgoing Ollama request', async () 
   const native = {
     ...body,
     system: [
-      { type: 'text', text: "You are a Claude agent, built on Anthropic's Claude Agent SDK." },
+      { type: 'text', text: claudeAgent },
       { type: 'text', text: 'Use the Claude Code tools. Opus 5.5 is available.' },
     ],
     messages: [...conversation, { role: 'system', content: [context] }],
@@ -55,26 +67,30 @@ test('restored environment reminders use the current model while quoted reminder
   const reminder = (text: string) => ({ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` })
   const environment = reminder('# Environment\nWorking directory: /project')
   const quote = reminder(opus)
-  const native = { ...body, messages: [
+  const conversation = [
     { role: 'user', content: [environment, quote, { type: 'text', text: 'Explain this' }, quote] },
     { role: 'assistant', content: 'Earlier reply' },
     { role: 'user', content: [environment, quote] },
-  ] }
-  const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
-  const { messages } = JSON.parse(String(request.init.body))
-  expect(messages[0].content[0]).toEqual(environment)
-  expect(messages[0].content[1].text).toContain('Qwen3.5 (4b)')
-  expect(messages[0].content[1].text).not.toContain('Opus')
-  expect(messages[0].content[3]).toEqual(quote)
-  expect(messages.slice(1)).toEqual(native.messages.slice(1))
+  ]
+  for (const prefix of [[], [{ role: 'system', content: 'Instructions' }]]) {
+    const native = { ...body, messages: [...prefix, ...conversation] }
+    const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
+    const { messages } = JSON.parse(String(request.init.body))
+    expect(messages.slice(0, prefix.length)).toEqual(prefix)
+    const first = messages[prefix.length].content
+    expect(first[0]).toEqual(environment)
+    expect(first[1].text).toContain('Qwen3.5 (4b)')
+    expect(first[1].text).not.toContain('Opus')
+    expect(first[3]).toEqual(quote)
+    expect(messages.slice(prefix.length + 1)).toEqual(conversation.slice(1))
+  }
 })
 
 test('only the exact HTTPS Ollama cloud origin receives the configured API key', async () => {
-  const cloud = fixture({ host: 'https://ollama.com:443', key: 'cloud-key' })
-  expect(await getConnection(cloud.engine)).toEqual({ base: 'https://ollama.com', key: 'cloud-key' })
+  const cloud = fixture({ key: 'cloud-key' })
+  expect(await getConnection(cloud.engine, 'https://ollama.com:443')).toEqual({ base: 'https://ollama.com', key: 'cloud-key' })
   for (const host of ['http://127.0.0.1:11434', 'https://ollama.com.example.org', 'http://ollama.com', 'https://ollama.com:444']) {
-    const { engine } = fixture({ host, key: 'cloud-key' })
-    expect((await getConnection(engine)).key).toBe('')
+    expect((await getConnection(cloud.engine, host)).key).toBe('')
   }
 })
 

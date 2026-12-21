@@ -1,7 +1,7 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking, WorkerRoute } from '../types'
 import { route } from './settings'
-import { atEndpoint, getChat, readView, updateView } from './runtime'
+import { getChat, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
 import { describeSubagents, matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
@@ -133,8 +133,8 @@ export function forgetChat(sessionId: string): void {
   }
 }
 
-function templateOnly({ system, tools }: Body, ollama = false): HistoryEntry {
-  return { request: { system, tools }, ollama }
+function templateOnly({ system, tools }: Body, ollama = false, subagentModel?: string): HistoryEntry {
+  return { request: { system, tools }, ollama, subagentModel }
 }
 
 // A thread update can replace the system prompt and tools independently.
@@ -150,10 +150,11 @@ async function remember($: EngineInterface, run: Run, loop: string, body: Body):
   if (run.retired) return
   const key = historyKey(run.sessionId, loop)
   const ollama = Boolean(run.model)
-  if (ollama) history.set(key, { request: body, ollama, turnId: run.turnId, rows: [] })
+  const { subagentModel } = run
+  if (ollama) history.set(key, { request: body, ollama, subagentModel, turnId: run.turnId, rows: [] })
   else {
     const template = body.thread?.type === 'continue' ? continuationTemplate(body, history.get(key)?.request) : body
-    if (template) history.set(key, { ...templateOnly(template), subagentModel: run.subagentModel })
+    if (template) history.set(key, templateOnly(template, ollama, subagentModel))
   }
   // Only the provider of the last main reply needs to survive a hot reload.
   if (loop !== MAIN || ollama === Boolean(run.ollamaThread)) return
@@ -172,7 +173,7 @@ async function continuesRememberedReply($: EngineInterface, entry: HistoryEntry)
 
 async function snapshot($: EngineInterface, stepModel: string, worker: boolean, agentId?: string): Promise<Run> {
   const sessionId = await $.session.id()
-  const view = await getChat($).catch(() => undefined)
+  const view = await getChat($, 'pin').catch(() => undefined)
   if (view?.owner !== sessionId) {
     return { sessionId, stepModel, worker, model: '',
       failure: 'Could not confirm the Ollama settings for this chat. Check the settings and retry.' }
@@ -191,13 +192,9 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   }
   if (model) {
     try {
-      const connection = await getConnection($)
+      const connection = await getConnection($, view.endpoint)
       if (sessionId !== await $.session.id()) throw new Error('Chat changed while capturing the connection.')
       run.connection = connection
-      if (view.endpoint && view.endpoint !== connection.base) {
-        await updateView($, state => state.owner === sessionId && state.endpoint === view.endpoint
-          ? atEndpoint(state, connection.base) : state)
-      }
       run.modelInfo = await captureWindow($, run, connection, model).catch(() => undefined)
     }
     catch { await fail($, run, 'connection', INVALID_CONNECTION) }
@@ -311,7 +308,7 @@ export async function executionCompact($: EngineInterface, e: Parameters<Hook<'s
     // Compaction can keep the last reply's UUID while replacing its entire prefix.
     // Native entries already contain only the template and delegation setting.
     if (e.trigger !== 'precompute' && result.messages && previous?.ollama && history.get(key) === previous) {
-      history.set(key, templateOnly(previous.request, true))
+      history.set(key, templateOnly(previous.request, true, previous.subagentModel))
     }
     return result
   } finally {
@@ -373,7 +370,7 @@ export async function executionComplete($: EngineInterface, e: Parameters<Hook<'
         entry.rows = undefined
         entry.turnId = undefined
         if (!completed || e.reason !== 'answer' || e.isAborted || run.request !== 'accepted' || run.failure) {
-          history.set(key, templateOnly(entry.request, entry.ollama))
+          history.set(key, templateOnly(entry.request, entry.ollama, entry.subagentModel))
         } else if (!entry.replyUuid) {
           const rows = await $.session.messages({ last: 1 }).catch(() => undefined)
           const reply = Array.isArray(rows) ? rows.at(-1) : undefined

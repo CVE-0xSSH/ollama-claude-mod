@@ -59,7 +59,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   })
   on('store.get', async (_, e) => {
     reads.push(e.key)
-    return { value: e.key === 'connection-v1' && connectionRead ? await connectionRead() : values.get(e.key) }
+    return { value: e.key === 'preferences:ui-test:endpoint' && connectionRead ? await connectionRead() : values.get(e.key) }
   })
   on('store.delete', (_, e) => { values.delete(e.key); return { value: undefined } })
   on('store.set', (_, e) => {
@@ -123,7 +123,7 @@ test('startup drops request and discovery caches without reading them or changin
   expect([...f.values]).toEqual(before)
 })
 
-test('a new chat keeps its defaults in memory until a user edits its settings', async ($, on) => {
+test('opening a chat and checking a prompt keep defaults in memory until a turn or an edit', async ($, on) => {
   const f = setup(on)
   f.session('untouched')
   const defaults = { enabled: false, mode: 'full', model: 'first' }
@@ -140,6 +140,7 @@ test('a new chat keeps its defaults in memory until a user edits its settings', 
   await command($, 'subagent')
   expect(f.state().preferences).toEqual({ ...defaults, enabled: true, mode: 'subagent' })
   expect(f.values.get('preferences:untouched')).toEqual({ version: 2, value: defaults })
+  expect(f.values.get('preferences:untouched:endpoint')).toBe(initial.endpoint)
 })
 
 test('a reload keeps the unedited chat Off when another chat changed the defaults to Full', async ($, on) => {
@@ -663,7 +664,8 @@ test('Advanced saves only a valid Ollama address on Enter', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: 'Use an HTTP or HTTPS Ollama address without credentials.' })).toBeDefined()
   expect(values.get('connection-v1')).toBe(initial.endpoint)
   await ui.input({ key: 'endpoint', text: 'http://host:11434' })
-  expect(values.get('connection-v1')).toBe('http://host:11434')
+  expect(values.get('preferences:ui-test:endpoint')).toBe('http://host:11434')
+  expect(values.get('connection-v1')).toBe(initial.endpoint)
   await ui.unmount()
 })
 
@@ -683,14 +685,32 @@ test('saving an address replaces the old catalog and checks the selected model a
   expect(f.requests).toContain(endpoint + '/api/show')
   expect(f.state().models.map(row => row.name)).toEqual(['first', 'new-model'])
   expect(f.state().modelWindow?.endpoint).toBe(endpoint)
-  expect(f.writes).toEqual(['connection-v1'])
+  expect(f.writes).toEqual(['preferences:ui-test:endpoint'])
   await ui.unmount()
+  f.session('another')
+  await $.classic.SessionStart({ source: 'startup', session_id: 'another' })
+  expect(f.state().endpoint).toBe(initial.endpoint)
+  f.session('ui-test')
+  await $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
+  expect(f.state().endpoint).toBe(endpoint)
+})
+
+test('an address control left open in a previous chat cannot redirect another chat', async ($, on) => {
+  const f = setup(on, { ...initial, settingsOpen: true })
+  const old = await mount($)
+  await old.press({ key: 'advanced' })
+  f.session('resumed')
+  await old.input({ key: 'endpoint', text: 'https://different.example' })
+  expect(f.writes).toEqual([])
+  expect(f.requests.some(url => url.startsWith('https://different.example'))).toBe(false)
+  await old.unmount()
 })
 
 test('Desktop forks and linked side chats inherit the parent, unlinked side chats stay Off', async ($, on) => {
   const f = setup(on, initial, 'claude-desktop')
   const parent = '11111111-1111-4111-8111-111111111111'
   f.values.set(`preferences:${parent}`, { version: 2, value: { ...initial.preferences, model: 'parent' } })
+  f.values.set(`preferences:${parent}:endpoint`, 'https://parent.example')
   f.values.set('preference-defaults-v1', { version: 2, value: { ...initial.preferences, mode: 'subagent', model: 'second' } })
   on('prompt.submit', (_, e) => ({ text: e.text }))
   for (const [id, source, side, mode, model] of [
@@ -706,6 +726,7 @@ test('Desktop forks and linked side chats inherit the parent, unlinked side chat
     const ui = await mount($)
     expect((await ui.find({ key: 'compact-mode' }))?.props.value).toBe(mode)
     expect(f.state().preferences.model).toBe(model)
+    expect(f.state().endpoint).toBe(source ? 'https://parent.example' : initial.endpoint)
     await ui.unmount()
     expect((await $.prompt.submit(prompt)).text).toBe('hello')
   }
@@ -716,6 +737,8 @@ for (const action of ['branch', 'clear'] as const) {
   test(`/${action} inherits the parent settings before the first model lookup`, async ($, on) => {
     const parent = { ...initial.preferences, enabled: action === 'clear', model: 'parent' }
     const f = setup(on, { ...initial, preferences: parent })
+    const endpoint = 'https://parent.example'
+    f.values.set('preferences:ui-test:endpoint', endpoint)
     f.values.set('preference-defaults-v1', { version: 2, value: { ...initial.preferences, enabled: !parent.enabled } })
     on('session.end', (_, e) => ({ sessionId: e.sessionId }))
     on('command.run', { command: action }, async () => {
@@ -724,12 +747,13 @@ for (const action of ['branch', 'clear'] as const) {
       f.resetState()
       await $.classic.SessionStart({ source: action === 'clear' ? 'clear' : 'fork', session_id: 'child' })
       expect(f.state().preferences).toEqual(parent)
+      expect(f.state().endpoint).toBe(endpoint)
       return { text: '' }
     })
     await command($, '', action)
     expect(f.state().preferences).toEqual(parent)
     await f.clock.settle()
-    expect(f.requests.sort()).toEqual(parent.enabled ? [`${initial.endpoint}/api/ps`, `${initial.endpoint}/api/show`] : [])
+    expect(f.requests.sort()).toEqual(parent.enabled ? [`${endpoint}/api/ps`, `${endpoint}/api/show`] : [])
     expect(f.writes).toEqual([])
   })
 }
@@ -763,8 +787,8 @@ test('opening the picker on a slow connection cannot replace a newer mode choice
   let reached!: () => void
   const waiting = new Promise<void>(resolve => { reached = resolve })
   const connection = new Promise<unknown>(resolve => { release = resolve })
-  f.connection(() => { reached(); return connection })
   const ui = await mount($)
+  f.connection(() => { reached(); return connection })
   await ui.press({ key: 'settings' })
   await waiting
   await ui.select({ key: 'compact-mode', value: 'subagent' })
