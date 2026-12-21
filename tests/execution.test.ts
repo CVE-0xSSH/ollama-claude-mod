@@ -27,10 +27,14 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
   let sessionId = id
   let sessionModel = 'claude-native'
   const preferences: Preferences = { enabled: true, mode, model: 'ollama-model' }
-  const stored = new Map<string, unknown>([[`preferences:${id}`, { version: 1, value: preferences }]])
+  const stored = new Map<string, unknown>([
+    [`preferences:${id}`, { version: 1, value: preferences }],
+    [`preferences:${id}:endpoint`, 'http://127.0.0.1:11434'],
+  ])
   const states = new Map<string, { value: unknown; version: number }>()
   const logs: { text: string; to: string }[] = []
   const writes: string[] = []
+  let failedWrite: string | undefined
   const session = {
     id: async () => sessionId,
     model: async () => sessionModel,
@@ -42,7 +46,11 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
     session,
     store: {
       get: async (key: string) => stored.get(key),
-      set: async (key: string, value: unknown) => { writes.push(key); stored.set(key, value) },
+      set: async (key: string, value: unknown) => {
+        if (key === failedWrite) throw new Error('store full')
+        writes.push(key)
+        stored.set(key, value)
+      },
     },
     fs: { write: async (path: string) => { writes.push(path) } },
     env: { get: async () => undefined },
@@ -119,6 +127,7 @@ function fixture(mode: Preferences['mode'] = 'full', reporting = false) {
 
   const host = {
     id, engine, session, preferences, stored, writes, controller, sent, logs,
+    failWrite: (key: string) => { failedWrite = key },
     request, fetch, step, send, run, spawn, finish, diagnostic,
     respond: (): FetchResult | Promise<FetchResult> => ok,
     setSessionId: (value: string) => { sessionId = value },
@@ -830,7 +839,36 @@ test('switching from Claude to a text-only model keeps the transcript and replac
   expect(bodyOf(f.sent[2]).messages).toEqual(original)
 })
 
-test('chat and worker requests never write to files or the plugin store in any mode', async () => {
+test('first use persists only the preferences and origin, even for a cloud account', async () => {
+  const f = fixture()
+  f.stored.clear()
+  f.stored.set('preference-defaults-v1', { version: 2, value: f.preferences })
+  f.engine.env.get = async key => key === 'OLLAMA_HOST' ? 'https://ollama.com:443/path' :
+    key === 'OLLAMA_API_KEY' ? 'fixture-cloud-key' : undefined
+  await f.run()
+  await f.finish(f.id)
+  const base = `preferences:${f.id}`
+  expect(f.writes).toEqual([base, `${base}:endpoint`])
+  expect(f.stored.get(base)).toEqual({ version: 2, value: f.preferences })
+  expect(f.stored.get(`${base}:endpoint`)).toBe('https://ollama.com')
+  expect(f.sent[0]?.init?.headers?.authorization).toBe('Bearer fixture-cloud-key')
+})
+
+test('a failed initial settings save prevents sending the conversation', async () => {
+  for (const field of ['', ':endpoint']) {
+    const f = fixture()
+    f.stored.clear()
+    f.stored.set('preference-defaults-v1', { version: 2, value: f.preferences })
+    f.failWrite(`preferences:${f.id}${field}`)
+    await f.step(f.id, 'claude-native', async model => {
+      expect((await f.send(model)).deny).toContain('settings')
+    })
+    expect(f.sent).toEqual([])
+    await f.finish(f.id)
+  }
+})
+
+test('chat and worker requests with saved settings never write to files or the plugin store', async () => {
   for (const mode of ['full', 'subagent', 'off'] as const) {
     const f = fixture(mode === 'off' ? 'full' : mode)
     f.preferences.enabled = mode !== 'off'
@@ -1231,7 +1269,7 @@ test('parallel workers keep their model through tool-result and inline-system co
 test('connection and policy errors keep request data out of logs and denials', async () => {
   for (const phase of ['connection', 'transport', 'restriction']) {
     const f = fixture()
-    if (phase === 'connection') f.stored.set('connection-v1', 123)
+    if (phase === 'connection') f.stored.set(`preferences:${f.id}:endpoint`, 123)
     f.respond = () => { throw new Error('secret transport token') }
     await f.step(f.id, 'claude-original', async model => {
       const body = bodyOf(f.request(model))
@@ -1249,7 +1287,7 @@ test('connection and policy errors keep request data out of logs and denials', a
 test('cloud error bodies redact credentials and stay out of denials and UI state', async () => {
   for (const phase of ['preparation', 'response'] as const) {
     const f = fixture('full', true)
-    f.stored.set('connection-v1', 'https://ollama.com')
+    f.stored.set(`preferences:${f.id}:endpoint`, 'https://ollama.com')
     f.engine.env.get = async name => name === 'OLLAMA_API_KEY' ? 'cloud-key-123' : undefined
     const errorBody = '{"error":"backend runner crashed","detail":"cloud-key-123","api_key":"another-key"}'
     const response = { ...ok.value, ok: false, status: 429, text: errorBody }
@@ -1291,7 +1329,7 @@ test('failed diagnostic formatting or logging cannot change the HTTP denial or t
 
 test('a disconnected subagent stops at the saved address while the native main chat can continue', async () => {
   const f = fixture('subagent', true)
-  f.stored.set('connection-v1', 'http://127.0.0.1:49172')
+  f.stored.set(`preferences:${f.id}:endpoint`, 'http://127.0.0.1:49172')
   f.engine.http.fetch = async () => { throw new Error('unreachable') }
   const agentId = `${f.id}-worker`
   await f.spawn(agentId)

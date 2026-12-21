@@ -4,10 +4,9 @@ import { discoverModels, getConnection, prepareRequest } from '../hooks/ollama'
 import { CLOUD_CATALOG } from '../hooks/catalog'
 
 type Sent = { url: string; init?: HttpInit }
-function fixture(options: { host?: string; key?: string; capabilities?: string[]; efforts?: (string | boolean)[]; defaultEffort?: string | boolean } = {}) {
+function fixture(options: { key?: string; capabilities?: string[]; efforts?: (string | boolean)[]; defaultEffort?: string | boolean } = {}) {
   const requests: Sent[] = []
   const engine = {
-    store: { get: async () => options.host },
     env: { get: async (name: string) => name === 'OLLAMA_API_KEY' ? options.key : undefined },
     http: { fetch: async (url: string, init?: HttpInit) => {
       requests.push({ url, init })
@@ -88,11 +87,10 @@ test('restored environment reminders use the current model while quoted reminder
 })
 
 test('only the exact HTTPS Ollama cloud origin receives the configured API key', async () => {
-  const cloud = fixture({ host: 'https://ollama.com:443', key: 'cloud-key' })
-  expect(await getConnection(cloud.engine)).toEqual({ base: 'https://ollama.com', key: 'cloud-key' })
+  const cloud = fixture({ key: 'cloud-key' })
+  expect(await getConnection(cloud.engine, 'https://ollama.com:443')).toEqual({ base: 'https://ollama.com', key: 'cloud-key' })
   for (const host of ['http://127.0.0.1:11434', 'https://ollama.com.example.org', 'http://ollama.com', 'https://ollama.com:444']) {
-    const { engine } = fixture({ host, key: 'cloud-key' })
-    expect((await getConnection(engine)).key).toBe('')
+    expect((await getConnection(cloud.engine, host)).key).toBe('')
   }
 })
 

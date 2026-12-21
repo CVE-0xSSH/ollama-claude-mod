@@ -45,7 +45,7 @@ const server = createServer(async (req, res) => {
   res.end()
 })
 
-async function chat(prompts, { resume, parent, side, shortThreads } = {}) {
+async function chat(prompts, { resume, parent, side, shortThreads, host } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
   const child = spawn('claude', ['-p', ...(shortThreads ? ['--plugin-dir', resolve('scripts/fixtures/threads')] : []),
     '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
@@ -57,7 +57,7 @@ async function chat(prompts, { resume, parent, side, shortThreads } = {}) {
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
       CLAUDE_CODE_HOST_SESSION_ID: 'local_' + crypto.randomUUID(), CLAUDE_CODE_SIDE_CHAT: side ? '1' : undefined,
       CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS: parent,
-      ANTHROPIC_BASE_URL: url + '/native', ANTHROPIC_API_KEY: 'fixture', OLLAMA_HOST: url },
+      ANTHROPIC_BASE_URL: url + '/native', ANTHROPIC_API_KEY: 'fixture', OLLAMA_HOST: host ?? url },
   })
   const done = once(child, 'close')
   const submit = text => child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text },
@@ -136,6 +136,20 @@ try {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   await testModeSwitches()
+  // The preceding chat left new chats Off. This one never opens /ollama.
+  const untouched = await chat(['private-native-turn'])
+  await chat(['/ollama full'])
+  await chat(['still-native'], { resume: untouched })
+  assert.deepEqual(routes(), ['Claude', 'Claude'])
+  requests.length = 0
+
+  // A fresh chat still gets Full. Resume it with an unreachable default server.
+  const routed = await chat(['first-ollama-turn'])
+  await chat(['/ollama off'])
+  await chat(['still-ollama'], { resume: routed, host: 'http://127.0.0.1:1' })
+  assert.deepEqual(routes(), ['kimi-k3.1-pro:cloud', 'kimi-k3.1-pro:cloud'])
+  requests.length = 0
+
   const parent = await chat(['/ollama off', 'one', '/reload-plugins', 'two', '/ollama model test:cloud',
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])
   assert.deepEqual(routes(), ['Claude', 'Claude', 'Claude', 'test:cloud', 'Claude', 'test:cloud', 'Claude'])
