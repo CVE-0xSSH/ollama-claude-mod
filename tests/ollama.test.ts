@@ -68,18 +68,23 @@ test('restored environment reminders use the current model while quoted reminder
   const reminder = (text: string) => ({ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` })
   const environment = reminder('# Environment\nWorking directory: /project')
   const quote = reminder(opus)
-  const native = { ...body, messages: [
+  const conversation = [
     { role: 'user', content: [environment, quote, { type: 'text', text: 'Explain this' }, quote] },
     { role: 'assistant', content: 'Earlier reply' },
     { role: 'user', content: [environment, quote] },
-  ] }
-  const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
-  const { messages } = JSON.parse(String(request.init.body))
-  expect(messages[0].content[0]).toEqual(environment)
-  expect(messages[0].content[1].text).toContain('Qwen3.5 (4b)')
-  expect(messages[0].content[1].text).not.toContain('Opus')
-  expect(messages[0].content[3]).toEqual(quote)
-  expect(messages.slice(1)).toEqual(native.messages.slice(1))
+  ]
+  for (const prefix of [[], [{ role: 'system', content: 'Instructions' }]]) {
+    const native = { ...body, messages: [...prefix, ...conversation] }
+    const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
+    const { messages } = JSON.parse(String(request.init.body))
+    expect(messages.slice(0, prefix.length)).toEqual(prefix)
+    const first = messages[prefix.length].content
+    expect(first[0]).toEqual(environment)
+    expect(first[1].text).toContain('Qwen3.5 (4b)')
+    expect(first[1].text).not.toContain('Opus')
+    expect(first[3]).toEqual(quote)
+    expect(messages.slice(prefix.length + 1)).toEqual(conversation.slice(1))
+  }
 })
 
 test('only the exact HTTPS Ollama cloud origin receives the configured API key', async () => {

@@ -155,10 +155,11 @@ function ollamaIdentity(body: Body, model: string) {
   // The leading billing block changes each turn and would invalidate the cache prefix.
   const system = typeof body.system === 'string' ? rewrite(body.system)
     : body.system?.filter(block => !block.text?.startsWith('x-anthropic-billing-header:')).map(systemBlock)
+  const firstUser = body.messages?.findIndex(message => message.role === 'user')
   const messages = body.messages?.map((message, index) => {
     const { role, content } = message
     if (role === 'system') return { ...message, content: typeof content === 'string' ? rewrite(content) : content.map(systemBlock) }
-    if (index !== 0 || role !== 'user' || !Array.isArray(content)) return message
+    if (index !== firstUser || !Array.isArray(content)) return message
     const [environment, reminder] = content
     if (environment?.type !== 'text' || typeof environment.text !== 'string' ||
         !environment.text.startsWith('<system-reminder>\n# Environment\n') ||
