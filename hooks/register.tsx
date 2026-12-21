@@ -8,6 +8,7 @@ import { modeLabels, renderUI, renderWelcome } from './ui'
 import { blockBackground, executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress, modelReference } from './route'
+import { syncPrivacy } from './privacy'
 import { pickerMenu } from './menu'
 import { modelOptions } from './catalog'
 
@@ -43,6 +44,7 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
   if (starting) refreshedSession = owner
   try {
     const chat = await getChat($)
+    if (starting) await syncPrivacy($, chat.route.mode === 'full')
     const connection = await getConnection($, chat.endpoint)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {
@@ -106,6 +108,7 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   if (prepared?.info instanceof Error) throw prepared.info
   const saved = await saveChat($, id, patch.model ? { ...patch, enabled: true, mode: 'full' } : patch, chat)
   if (selection !== undefined && id === await $.session.id()) {
+    await syncPrivacy($, saved.route.mode === 'full')
     if (saved.route.worker !== chat.route.worker) $.ui.invalidate('tool.describe')
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
@@ -254,6 +257,7 @@ export const register: Register = on => {
     if (e.isMeta || e.command || !(['composer', 'bridge', 'sdk'].includes(e.origin.kind) || e.origin.kind === 'plugin' && e.origin.asUser)) return next(e)
     const chat = await getChat($)
     const { main } = chat.route
+    await syncPrivacy($, chat.route.mode === 'full')
     // Validate new uploads before the host merges them with earlier images.
     if (main && e.attachments?.some(item => item.type === 'image')) {
       const model = await getConnection($, chat.endpoint).then(connection => showModel($, connection, main)).catch(() => undefined)

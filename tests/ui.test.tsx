@@ -158,6 +158,35 @@ test('a reload keeps the unedited chat Off when another chat changed the default
   await ui.unmount()
 })
 
+test('Full pauses usage telemetry and terminal titles only while selected', async ($, on) => {
+  const f = setup(on)
+  on('env.set', (_, e) => { f.env[e.name] = e.value; return { value: {} } })
+  const flags = () => [f.env.DISABLE_TELEMETRY, f.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE]
+  await $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
+  expect(flags()).toEqual(['1', '1'])
+  await command($, 'subagent')
+  expect(flags()).toEqual([undefined, undefined])
+  await command($, 'model second')
+  expect(flags()).toEqual(['1', '1'])
+  f.env.DISABLE_TELEMETRY = 'set-elsewhere'
+  await command($, 'off')
+  expect(flags()).toEqual(['set-elsewhere', undefined])
+})
+
+test('Full respects existing opt-outs and a host that refuses an environment change', async ($, on) => {
+  const f = setup(on)
+  f.env.DISABLE_TELEMETRY = '1'
+  const writes: string[] = []
+  on('env.set', (_, e) => {
+    writes.push(e.name)
+    return { value: { deny: 'managed' } }
+  })
+  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  expect((await $.tool.judge({ tool: 'Bash', input: {}, tool_use_id: 'call' })).decision).toBe('ask')
+  await command($, 'off')
+  expect(writes).toEqual(['CLAUDE_CODE_DISABLE_TERMINAL_TITLE'])
+})
+
 test('a named model starts Full from Off or Subagents, including the current model', async ($, on) => {
   const f = setup(on)
   for (const args of ['off extra', 'full extra', 'subagent extra', 'never', 'status']) {
