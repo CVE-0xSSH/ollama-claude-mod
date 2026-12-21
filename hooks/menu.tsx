@@ -50,7 +50,7 @@ export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt' | 'P
   )
   return (
     <Box key={`${key}-menu`} flexDirection="column" alignItems="flex-start">
-      {e.component === 'Pane' ? <Text weight="bold">Ollama · Full  <Text dimColor>↑↓ move · Enter select · Esc cancel</Text></Text> :
+      {e.component === 'Pane' ? <Text weight="bold">{label}  <Text dimColor>↑↓ move · Enter select · Esc cancel</Text></Text> :
         <Button key={key} plain={e.surface === 'desktop' ? undefined : true} label={`${title}${isOpen ? ' ▴' : ' ▾'}`}
           onPress={() => setOpen(isOpen ? null : { key })} />}
       {isOpen ? (

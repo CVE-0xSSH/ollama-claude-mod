@@ -293,26 +293,62 @@ for (const newer of ['model newer', 'off']) {
   })
 }
 
-test('Off makes no startup or native picker requests and still discovers models on demand', async ($, on) => {
+test('Off makes no startup or named /model requests and discovers models when opening /model', async ($, on) => {
   const endpoint = 'http://off-startup:11434'
   const f = setup(on, { ...initial, endpoint, models: [], preferences: { ...initial.preferences, enabled: false } })
   f.http(() => reply({ models: [{ name: 'found', capabilities: ['tools'] }], capabilities: ['tools'] }))
   const nativeCommands: string[] = []
   on('command.run', { command: 'model' }, (_, e) => { nativeCommands.push(e.args); return { text: '' } })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
   await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
-  await command($, '', 'model')
+  await command($, 'sonnet', 'model')
   await f.clock.settle()
   expect(f.requests).toEqual([])
-  await command($, 'model')
+  await command($, '', 'model')
   await f.clock.settle()
   expect(f.requests).toContain(`${endpoint}/api/tags`)
   expect(f.state().models.map(model => model.name)).toContain('found')
   expect(f.state().preferences.enabled).toBe(false)
-  expect(nativeCommands).toEqual([''])
+  expect(nativeCommands).toEqual(['sonnet'])
+  const ui = await mountPicker($)
+  expect((await ui.find({ key: 'model-option-:claude' }))?.props.label).toContain('✓ Claude models…')
+  await ui.press({ key: 'model-option-found' })
+  expect(f.state().preferences).toMatchObject({ enabled: true, mode: 'full', model: 'found' })
+  expect(nativeCommands).toEqual(['sonnet'])
+  await ui.unmount()
   f.requests.length = 0
   await command($, 'model first')
   expect(f.requests).toContain(`${endpoint}/api/show`)
   expect(f.requests).not.toContain(`${endpoint}/api/tags`)
+})
+
+test('the Claude row leaves Full and hands selection to the native picker', async ($, on) => {
+  const f = setup(on)
+  const calls: string[] = []
+  on('command.run', { command: 'model' }, (_, e) => { calls.push(e.command); return {} })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
+  await command($, '', 'model')
+  const ui = await mountPicker($)
+  expect(f.writes).toEqual([])
+  expect((await ui.find({ key: 'model-option-:claude' }))?.props.label).toContain('Switch to Claude…')
+  await ui.press({ key: 'model-option-:claude' })
+  expect(f.state().preferences).toMatchObject({ enabled: false, model: 'first' })
+  expect(calls).toEqual(['model'])
+  await ui.unmount()
+})
+
+test('Desktop, SDK commands and terminals without panes keep native /model', async ($, on) => {
+  const f = setup(on)
+  on('command.run', { command: 'model' }, () => ({ text: 'native' }))
+  on('ui.open', () => ({ value: { isPlaced: false, reason: 'unavailable' } }))
+  expect((await command($, '', 'model')).text).toBe('native')
+  expect((await $.command.run({ command: 'model', args: '', origin: { kind: 'sdk' }, presentation: { isFullscreen: false, columns: 80 } })).text).toBe('native')
+  f.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop'
+  expect((await command($, '', 'model')).text).toBe('native')
+  expect(f.writes).toEqual([])
+  expect(f.requests).toEqual([])
 })
 
 test('Subagents waits for settings or a worker before looking up the model', async ($, on) => {
@@ -382,6 +418,11 @@ test('Desktop /ollama model shows the native select alongside effort and Advance
   await ui.unmount()
 })
 
+function mountPicker($: Engine) {
+  return $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'Pane', requestId: 'ollama-model',
+    props: { title: 'Ollama models', placement: 'inline', isFocused: true, bodyColumns: 80, scroll: { offset: 0, bodyRows: 10 }, view: {} } })
+}
+
 test('terminal /ollama model opens a focused, searchable pane and closes on selection', async ($, on) => {
   const f = setup(on, { ...initial, preferences: { ...initial.preferences, mode: 'subagent' } })
   const opened: unknown[] = []
@@ -393,8 +434,8 @@ test('terminal /ollama model opens a focused, searchable pane and closes on sele
   expect(await command($, 'model')).toEqual({})
   await f.clock.settle()
   expect(opened).toMatchObject([{ id: 'ollama-model', focus: true, closeOnEscape: true }])
-  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'Pane', requestId: 'ollama-model',
-    props: { title: 'Ollama models', placement: 'inline', isFocused: true, bodyColumns: 80, scroll: { offset: 0, bodyRows: 10 }, view: {} } })
+  const ui = await mountPicker($)
+  expect(await ui.find({ key: 'model-option-:claude' })).toBeUndefined()
   expect((await ui.find({ key: 'model-search' }))?.props.autoFocus).toBe(true)
   expect(await ui.find({ key: 'model-option-flash:cloud' })).toBeDefined()
   expect(await ui.find({ key: 'model-option-flash:1017-cloud' })).toBeUndefined()

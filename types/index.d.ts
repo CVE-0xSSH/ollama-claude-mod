@@ -40,7 +40,7 @@ export type ViewState = {
   endpoint: string
   settingsOpen: boolean
   openMenu?: OpenMenu
-  pickerQuery?: string
+  picker?: { includeClaude: boolean; query?: string }
   modelWindow?: ModelWindow
   notice: string
 }

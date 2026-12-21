@@ -82,10 +82,17 @@ async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | '
 
 // A command leaves the keyboard in the composer. Only a pane can request
 // focus on open, so the terminal picker gets its own search field.
-async function openModelPicker($: EngineInterface) {
-  await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null, pickerQuery: '' }))
+async function openModelPicker($: EngineInterface, includeClaude = false) {
+  await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null, picker: { includeClaude } }))
+  const title = includeClaude ? 'Select model' : 'Ollama models'
+  const opened = await $.ui.open({ id: 'ollama-model', title, focus: true, closeOnEscape: true, rows: 12 }).catch(() => undefined)
+  if (!opened?.isPlaced) {
+    // An unplaced pane can otherwise appear later on a different surface.
+    await $.ui.close({ id: 'ollama-model' }).catch(() => undefined)
+    return false
+  }
   void refresh($, 'picker').catch(() => undefined)
-  await $.ui.open({ id: 'ollama-model', title: 'Ollama models', focus: true, closeOnEscape: true, rows: 12 })
+  return true
 }
 
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string) {
@@ -199,15 +206,19 @@ export const register: Register = on => {
     } finally { finish?.() }
   })
 
+  on('command.run', { command: 'model' }, async ($, e, next) => {
+    if (e.args.trim() || e.origin.kind !== 'composer' || await isLaunched($) || await commandSurface($) !== 'terminal') return next(e)
+    return await openModelPicker($, true) ? {} : next(e)
+  })
+
   on('command.run', { command: 'ollama' }, async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     try {
       const [command, ...rest] = e.args.trim().split(/\s+/)
       if (!command || (command === 'model' && !rest.length)) {
         const surface = await commandSurface($)
-        if (surface === 'desktop') await openSettings($, 'desktop')
-        else if (command === 'model' && surface === 'terminal') await openModelPicker($)
-        else await openSettings($, command === 'model' ? 'model' : 'settings')
+        if (command === 'model' && surface === 'terminal' && await openModelPicker($)) return {}
+        await openSettings($, surface === 'desktop' ? 'desktop' : command === 'model' ? 'model' : 'settings')
         return {}
       }
       let saved
@@ -267,14 +278,27 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: 'ollama-model' }, async ($, e) => {
     const state = await getChat($, 'cached')
-    const { model } = state.route
-    const options = modelOptions(modelChoices(state.models, model), model, !!state.pickerQuery?.trim())
-    return pickerMenu($, e, { key: 'model', query: state.pickerQuery }, { key: 'model', value: model, options, searchable: true,
-      onSelect: model => change($, { model }, state.owner),
+    const { model, main } = state.route
+    const { includeClaude = false, query } = state.picker ?? {}
+    const options = modelOptions(modelChoices(state.models, model), model, !!query?.trim())
+    if (includeClaude) options.unshift({ value: ':claude', label: main ? 'Switch to Claude…' : 'Claude models…' })
+    const value = includeClaude && !main ? ':claude' : model
+    const label = includeClaude ? 'Select model' : 'Ollama · Full'
+    return pickerMenu($, e, { key: 'model', query }, { key: 'model', label, value, options, searchable: true,
+      onSelect: async choice => {
+        if (!includeClaude || choice !== ':claude') return change($, { model: choice }, state.owner)
+        if (await $.session.id() !== state.owner) return
+        // Hand Claude selection back to its own picker. No model aliases or
+        // plugin-owned entries are written into Claude's settings.
+        try {
+          if (main) await persist($, { enabled: false }, state.owner)
+          if (await $.session.id() === state.owner) await $.command.run({ command: 'model' })
+        } catch (error) { if (await $.session.id() === state.owner) await notice($, message(error)) }
+      },
     }, async openMenu => {
       if (await $.session.id() !== state.owner) return
       if (!openMenu) return $.ui.close({ id: 'ollama-model' })
-      await updateView($, current => ({ ...current, pickerQuery: openMenu.query }))
+      await updateView($, current => ({ ...current, picker: { includeClaude, query: openMenu.query } }))
     })
   })
 

@@ -14,7 +14,9 @@ claude plugin install ollama --marketplace ollama/ollama-claude-code
 
 ## Usage
 
-In Claude Code, run `/ollama model` to choose a local or cloud model. Choosing a model turns on **Full** for the chat and its subagents. To keep Claude in the main chat, switch to `/ollama subagent`.
+In the terminal, run `/model` to choose an Ollama model or open Claude’s model list. Use `/ollama model` for just the Ollama models in the terminal or Claude Desktop.
+
+Choosing an Ollama model turns on **Full** for the chat and its subagents. To keep Claude in the main chat, switch to `/ollama subagent`.
 
 Switch modes in the Ollama bar or with a command.
 
