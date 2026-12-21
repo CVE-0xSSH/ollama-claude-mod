@@ -4,7 +4,7 @@ import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, saveConnection, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import { atEndpoint, endChat, getChat, notice, prepareBranch, readView, saveChat, updateView } from './runtime'
-import { modeLabels, renderUI } from './ui'
+import { modeLabels, renderUI, renderWelcome } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress } from './route'
@@ -250,6 +250,13 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => await isLaunched($) ? next(e) : executionComplete($, e, next))
   on('session.compact', async ($, e, next) => await isLaunched($) ? next(e) : executionCompact($, e, next))
   on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
+
+  on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
+    if (!e.props.isLive || e.props.agent || await isLaunched($)) return next(e)
+    const { route: { main }, models, routingWarning } = await getChat($, 'cached')
+    if (!main || routingWarning?.model === main && !routingWarning.worker) return next(e)
+    return renderWelcome($, e, main, models.find(row => row.name === main))
+  })
 
   // Move focus with the rows instead of scrolling past the active button.
   on('ui.key', { component: ['Pane', 'AbovePrompt'], plugin: 'ollama', key: ['up', 'down'] }, async ($, e, next) => {

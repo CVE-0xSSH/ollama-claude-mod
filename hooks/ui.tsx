@@ -1,10 +1,10 @@
 import type { EngineInterface, RenderElement, RenderInput } from 'claude-code'
-import type { Mode, ModelWindow, OpenMenu, Thinking, ViewState } from '../types'
+import type { Mode, ModelWindow, OllamaModel, OpenMenu, Thinking, ViewState } from '../types'
 import type { route } from './settings'
 import { chevronSvg } from './icons'
 import { pickerMenu } from './menu'
 import type { Menu } from './menu'
-import { displayName, modelChoices, modelOptions } from './catalog'
+import { displayName, isCloudModel, modelChoices, modelOptions } from './catalog'
 
 const HELD_OFF = 'Claude answered instead of Ollama because your organization hasn’t approved this plugin. Ask an administrator to enable it in managed settings.'
 
@@ -63,6 +63,18 @@ function subagentLabel(models: string[], main: string) {
   const distinct = new Set(models).size
   if (distinct > 1) return `${count} · ${distinct} models`
   return first === main ? count : `${count} · ${displayName(first)}`
+}
+
+// Welcome's model and plan are read-only. Draw the active Ollama route
+// without attributing its requests to the Claude account's billing plan.
+export function renderWelcome($: EngineInterface, e: RenderInput<'Welcome'>, model: string, selected?: OllamaModel) {
+  const { Box, Text } = $.ui.resolve(e)
+  const cloud = selected?.isCloud ?? isCloudModel(model)
+  return <Box flexDirection="column" paddingX={1}>
+    <Text><Text weight="bold">Claude Code</Text> <Text dimColor>v{e.props.version}</Text></Text>
+    <Text wrap="truncate-end">{displayName(model)} · {cloud ? 'Ollama Cloud' : 'Ollama'}</Text>
+    {e.props.cwd ? <Text dimColor wrap="truncate-end">{e.props.cwd}</Text> : null}
+  </Box>
 }
 
 export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: ViewState & { route: ReturnType<typeof route> }, actions: UIActions) {

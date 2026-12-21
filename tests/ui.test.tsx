@@ -79,6 +79,28 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   }
 }
 
+test('only the live Full chat replaces Claude’s welcome model and plan', async ($, on) => {
+  setup(on)
+  on('ui.render', { component: 'Welcome' }, ($, e) => $.ui.resolve(e).Text({ children: e.props.model }))
+  const header = { version: '2.1.353', model: 'Opus 5.5', plan: 'Claude Ultra', cwd: '~/project', isLive: true, agent: null }
+  const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'Welcome', props: header })
+  expect(await ui.find({ type: 'Text', text: 'First · Ollama' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '~/project' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Opus|Claude Ultra/ })).toBeUndefined()
+  await command($, 'model kimi-k3.1-pro:cloud')
+  expect(await ui.find({ type: 'Text', text: 'Kimi K3.1 Pro · Ollama Cloud' })).toBeDefined()
+  for (const props of [{ ...header, isLive: false }, { ...header, agent: 'worker' }]) {
+    await ui.redraw(props)
+    expect(await ui.find({ type: 'Text', text: 'Opus 5.5' })).toBeDefined()
+  }
+  await ui.redraw(header)
+  for (const mode of ['subagent', 'off']) {
+    await command($, mode)
+    expect(await ui.find({ type: 'Text', text: 'Opus 5.5' })).toBeDefined()
+  }
+  await ui.unmount()
+})
+
 test('startup drops request and discovery caches without reading them or changing preferences', async ($, on) => {
   const f = setup(on, { ...initial, notice: 'Ollama ergo:cloud · response · HTTP 400', preferences: { ...initial.preferences, enabled: false } })
   const before = [...f.values]
