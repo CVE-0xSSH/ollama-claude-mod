@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
-import type { ModelWindow, OllamaModel, SavedPreferences } from '../types'
+import type { ModelWindow, OllamaModel, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, OllamaRequestError, runningContext, showModel } from './ollama'
 import type { Connection } from './ollama'
 import { cachedModels } from './discovery'
@@ -149,7 +149,7 @@ export async function releaseWindow($: EngineInterface, run: object): Promise<vo
 
 type WindowOptions = {
   owner?: string
-  preferences?: SavedPreferences
+  chat?: Pick<ViewState, 'preferences' | 'endpoint'>
   connection?: Connection
   inspect?: boolean
   prepared?: WindowLookup
@@ -158,7 +158,8 @@ type WindowOptions = {
 export async function refreshConfiguredWindow($: EngineInterface, options: WindowOptions = {}): Promise<ModelWindow | undefined> {
   const version = ++revision
   const owner = options.owner ?? await $.session.id()
-  const { main, model } = route(options.preferences ?? (await getChat($)).preferences)
+  const chat = options.chat ?? await getChat($)
+  const { main, model } = route(chat.preferences)
   if (version !== revision || owner !== await $.session.id()) return
   if (!main && configured) {
     configured = undefined
@@ -166,7 +167,8 @@ export async function refreshConfiguredWindow($: EngineInterface, options: Windo
   }
   const { prepared } = options
   if (!main && !options.inspect && !prepared) return
-  const connection = options.connection ?? await getConnection($)
+  const connection = options.connection ?? await getConnection($, chat.endpoint)
+  if (connection.base !== chat.endpoint || version !== revision || owner !== await $.session.id()) return
   if (prepared && (prepared.window.endpoint !== connection.base || prepared.window.model !== model)) return
   const { window, info } = prepared ?? await lookupWindow($, connection, model)
   if (version !== revision || owner !== await $.session.id()) return window

@@ -1,7 +1,7 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
 import type { OllamaModel, Thinking, WorkerRoute } from '../types'
 import { route } from './settings'
-import { atEndpoint, getChat, readView, updateView } from './runtime'
+import { getChat, readView, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
@@ -170,7 +170,7 @@ async function continuesRememberedReply($: EngineInterface, entry: HistoryEntry)
 
 async function snapshot($: EngineInterface, stepModel: string, worker: boolean, agentId?: string): Promise<Run> {
   const sessionId = await $.session.id()
-  const view = await getChat($).catch(() => undefined)
+  const view = await getChat($, 'pin').catch(() => undefined)
   if (view?.owner !== sessionId) {
     return { sessionId, stepModel, worker, model: '',
       failure: 'Could not confirm the Ollama settings for this chat. Check the settings and retry.' }
@@ -188,13 +188,9 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   }
   if (model) {
     try {
-      const connection = await getConnection($)
+      const connection = await getConnection($, view.endpoint)
       if (sessionId !== await $.session.id()) throw new Error('Chat changed while capturing the connection.')
       run.connection = connection
-      if (view.endpoint && view.endpoint !== connection.base) {
-        await updateView($, state => state.owner === sessionId && state.endpoint === view.endpoint
-          ? atEndpoint(state, connection.base) : state)
-      }
       run.modelInfo = await captureWindow($, run, connection, model).catch(() => undefined)
     }
     catch { await fail($, run, 'connection', INVALID_CONNECTION) }
