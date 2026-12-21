@@ -306,9 +306,8 @@ export async function executionCompact($: EngineInterface, e: Parameters<Hook<'s
   try {
     const result = await next(e)
     // Compaction can keep the last reply's UUID while replacing its entire prefix.
-    // Native entries already contain only the template and delegation setting.
-    if (e.trigger !== 'precompute' && result.messages && previous?.ollama && history.get(key) === previous) {
-      history.set(key, templateOnly(previous.request, true, previous.subagentModel))
+    if (e.trigger !== 'precompute' && result.messages && previous && history.get(key) === previous) {
+      history.set(key, templateOnly(previous.request, previous.ollama, previous.subagentModel))
     }
     return result
   } finally {
@@ -540,10 +539,10 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   }
 
   if (!run.model) {
-    // A short continuation inherits the previous tools. Send a fresh description
-    // only when the target changes, including restoring the original on Off.
+    // Claude can reuse its Agent description only if Claude received the
+    // previous tools and the subagent model is unchanged.
     const previous = !whole.tools && whole.thread?.type === 'continue' ? history.get(historyKey(run.sessionId, loop)) : undefined
-    const inherited = previous?.subagentModel !== run.subagentModel ? previous?.request.tools : undefined
+    const inherited = previous && (previous.ollama || previous.subagentModel !== run.subagentModel) ? previous.request.tools : undefined
     const outgoing = compacting || run.worker ? whole : describeSubagents(whole, run.subagentModel, inherited)
     const response = await nativeRequest(outgoing, changed || outgoing !== body)
     if (!compacting && !run.worker && response.value?.ok && !next.signal.aborted) await remember($, run, loop, whole)
