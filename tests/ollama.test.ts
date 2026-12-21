@@ -39,10 +39,11 @@ test('rewrite the host reminder on the first user row and preserve the original 
   const text = (text: string) => ({ type: 'text', text })
   const reminder = (value: string) => text(`<system-reminder>\n${value}\n</system-reminder>`)
   const env = reminder('# Environment\nWorking directory: /project')
+  const prefix = [env, reminder('Other context')]
   const quote = reminder(opus)
   const messages = [
     { role: 'system', content: [text(opus)] },
-    { role: 'user', content: [env, quote, text('Explain this'), quote] },
+    { role: 'user', content: [...prefix, quote, text('Explain this'), quote] },
     { role: 'assistant', content: opus },
     { role: 'user', content: [env, quote, { type: 'tool_result', content: [text(opus)] }] },
   ]
@@ -52,7 +53,7 @@ test('rewrite the host reminder on the first user row and preserve the original 
   const sent = JSON.parse(String(request.init.body))
   expect(sent.system).toEqual([text(identity)])
   expect(sent.messages[0].content).toEqual([text(identity)])
-  expect(sent.messages[1].content).toEqual([env, reminder(identity), text('Explain this'), quote])
+  expect(sent.messages[1].content).toEqual([...prefix, reminder(identity), text('Explain this'), quote])
   expect(sent.messages.slice(2)).toEqual(messages.slice(2))
   expect(native).toEqual(original)
 })
