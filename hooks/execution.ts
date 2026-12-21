@@ -435,7 +435,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const tagged = 'x-claude-code-compaction' in headers
   const summary = tagged && !agent && compactions.size === 1 ? compactions.values().next().value : compactions.get(loop)
   const compacting = tagged || !!summary
-  const run = compacting ? summary : inFlight.get(loop)
+  let run = compacting ? summary : inFlight.get(loop)
   if (run?.retired || next.signal.aborted) return { deny: 'Request cancelled.' }
   const ambiguous = !agent && (compacting ? compactions.size > 1 : !run && compactions.size > 0)
   if (ambiguous && [...compactions.values()].some(r => r.model || r.failure)) {
@@ -473,16 +473,30 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
       }
     }
   }
+  // WebSearch makes its own Messages request between steps. Use the turn
+  // that asked for the search, even if the user has since switched models.
+  const [tool] = tools
+  const search = !compacting && !body.thread && tools.length === 1 && tool?.name === 'web_search' &&
+    tool.type?.startsWith('web_search_') && tool.input_schema === undefined
+  if (search && !run) {
+    if (loop === MAIN) {
+      const sessionId = idle?.owner ?? await $.session.id().catch(() => undefined)
+      if (!sessionId) return { deny: 'Cannot verify the chat for this web search.' }
+      const turnId = history.get(historyKey(sessionId, MAIN))?.turnId
+      if (turnId) run = turns.get(turnId)
+    } else run = agents.get(loop)
+    if (run?.retired || next.signal.aborted) return { deny: 'Request cancelled.' }
+  }
   // Even in Off, a later switch to Full needs the main thread's system
   // prompt and tools. Keep side requests and workers out of that template.
-  if (passthrough && (!run || run.worker || compacting || !body.thread)) return nativeRequest(body, changed)
+  if (!search && passthrough && (!run || run.worker || compacting || !body.thread)) return nativeRequest(body, changed)
 
   const beta = headers['anthropic-beta'] ?? ''
   const kind = headers['x-claude-1p-request-class']
   const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
     headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' ||
     (!body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined))
-  if (!tagged && side) return nativeRequest(body, changed)
+  if (!tagged && side && !search) return nativeRequest(body, changed)
 
   if (!run) {
     if (agent && (!idle || idle.workers?.some(w => w.agentId === agent))) {
@@ -502,6 +516,13 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   }
   if (run.failure) return { deny: run.failure }
   if (workerRouteChanged(run)) return { deny: 'Ollama settings changed during this run. Rerun this subagent.' }
+  if (search) {
+    if (!run.model) return nativeRequest(body, changed)
+    if (!run.connection) return { deny: INVALID_CONNECTION }
+    // A tool failure belongs to the search. Leave the chat's history,
+    // request status and retry guard alone for the tool result.
+    return sendToOllama($, { ...run }, run.connection, body, next)
+  }
   if (run.request) return { deny: 'This Ollama request has already started and cannot be replayed. Start a new turn.' }
   if (!compacting && !matchesStepModel(body.model, run.stepModel)) {
     return run.model ? fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.') : nativeRequest(body, changed)

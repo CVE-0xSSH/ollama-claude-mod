@@ -28,6 +28,8 @@ Switch modes in the Ollama bar or with a command.
 
 By default, **Subagents** uses Inkling 2 Small and **Full** uses Kimi K3.1 Pro. Both run on Ollama Cloud. Once you choose a model, both modes use it.
 
+When an Ollama model calls WebSearch, the search also runs through Ollama. Searches with domain allowlists or blocklists fail because Ollama cannot enforce those filters.
+
 In the terminal, type to filter models and versions, use ↑ and ↓ to move, and press Enter to select or Esc to cancel. Use `/ollama model MODEL` to select a model by name. Open settings with `/ollama` or **…** in the bar.
 
 ## Uninstall

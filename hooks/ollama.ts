@@ -105,6 +105,8 @@ export async function prepareRequest(
   // Clear Claude's switch in this copy; the original remains intact for native requests.
   const request = {
     ...body,
+    // Claude Code includes Anthropic account and device IDs in metadata.
+    metadata: undefined,
     messages: capabilities.vision ? body.messages : textOnlyMessages(body.messages),
     thinking: undefined,
     output_config: supportedEffort && !['on', 'off'].includes(supportedEffort) ? { effort: supportedEffort } : undefined,

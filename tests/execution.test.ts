@@ -544,6 +544,44 @@ test('classifier requests stay native and omit thinking-only Ollama replies', as
   }
 })
 
+const webSearch = { type: 'web_search_20250305', name: 'web_search', max_uses: 8 }
+const query = { messages: [{ role: 'user', content: 'search' }], tools: [webSearch], stream: true }
+
+test('WebSearch uses the requesting turn’s Ollama model and connection only until completion', async () => {
+  const f = fixture('full', true)
+  await f.run()
+  f.preferences.enabled = false
+  f.preferences.model = 'different-model'
+  f.stored.set('connection-v1', 'https://another.example')
+  const request = f.request('claude-haiku', undefined, { ...query, metadata: { user_id: 'native-id' },
+    tools: [{ ...webSearch, allowed_domains: [], blocked_domains: [] }] })
+  expect(await f.fetch(request)).toBe(ok)
+  expect(f.sent[1]?.url).toBe(ollama)
+  expect(f.sent[1]?.init?.headers?.authorization).toBeUndefined()
+  expect(f.sent[1]?.init?.headers?.['x-api-key']).toBeUndefined()
+  expect(bodyOf(f.sent[1])).toEqual({ model: 'ollama-model', ...query })
+  await f.finish(f.id)
+  expect(await f.fetch(request)).toBe(ok)
+  expect(f.sent[2]?.url).toBe(native)
+})
+
+test('a failed or restricted WebSearch never falls back to Claude or stops the next step', async () => {
+  const f = fixture('subagent', true)
+  const agentId = f.id + '-worker'
+  await f.run({ agentId })
+  const send = (tool: object) => f.send('claude-haiku', { ...query, tools: [tool] }, agentId)
+  for (const field of ['allowed_domains', 'blocked_domains']) {
+    expect((await send({ ...webSearch, [field]: ['example.org'] })).deny).toContain('domain restrictions')
+  }
+  f.respond = () => ({ value: { ...ok.value, ok: false, status: 403 } })
+  expect((await send(webSearch)).deny).toContain('HTTP 403')
+  f.respond = () => ok
+  await f.run({ agentId, index: 1 })
+  expect(f.sent.map(request => request.url)).toEqual([ollama, ollama, ollama])
+  expect(bodyOf(f.sent[1]).tools).toEqual([webSearch])
+  await f.finish(agentId, agentId)
+})
+
 test('native web search omits empty domain lists and preserves real restrictions', async () => {
   for (const { domains, expected } of [
     { domains: { allowed_domains: [], blocked_domains: [] }, expected: {} },
