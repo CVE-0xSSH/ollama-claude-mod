@@ -7,11 +7,15 @@ const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', 
 // A null model follows the mode. A string is the user's choice, even when it matches a preset.
 export const initial: SavedPreferences = { enabled: true, mode: 'subagent', model: null }
 
+export function modelForMode(p: SavedPreferences, mode = p.mode) {
+  return p.model ?? modeDefaults[mode]
+}
+
 // The UI, prompt checks and execution all interpret a chat the same way.
 // Off keeps the last model and effort available in settings.
 export function route(p: SavedPreferences) {
   const mode = p.enabled ? p.mode : 'off'
-  const model = p.model ?? modeDefaults[p.mode]
+  const model = modelForMode(p)
   return { mode, model, main: mode === 'full' ? model : '', worker: p.enabled ? model : '' } as const
 }
 

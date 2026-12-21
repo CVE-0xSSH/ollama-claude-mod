@@ -1,6 +1,6 @@
 import type { EngineInterface, RenderElement, RenderInput } from 'claude-code'
 import type { Mode, ModelWindow, OllamaModel, OpenMenu, Thinking, ViewState } from '../types'
-import type { route } from './settings'
+import { modelForMode, type route } from './settings'
 import { chevronSvg } from './icons'
 import { pickerMenu } from './menu'
 import type { Menu } from './menu'
@@ -140,24 +140,26 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const notice = state.notice || (preferences.enabled || state.settingsOpen ? state.connectionIssue : undefined)
   const warning = state.routingWarning
   function modelControl(label?: string) {
+    const value = modelForMode(preferences, 'full')
+    const choice = value === model ? selected : state.models.find(row => row.name === value)
     const searchable = !isDesktop || openRow === 'model'
-    const rows = isDesktop || openRow === 'model' ? state.models : selected ? [selected] : []
-    const { options, hiddenVersions } = modelOptions(rows, model, searchable && (isDesktop || !!state.openMenu?.query?.trim()))
+    const rows = isDesktop || openRow === 'model' ? state.models : choice ? [choice] : []
+    const { options, hiddenVersions } = modelOptions(rows, value, searchable && (isDesktop || !!state.openMenu?.query?.trim()))
     // Desktop rejects the entire bar if a Select has more than 64 options.
-    const limit = selectLimit - (selected ? 0 : 1)
+    const limit = selectLimit - (choice ? 0 : 1)
     const overflow = !searchable && (options.length > limit || hiddenVersions)
     if (overflow) {
-      const current = options.find(one => one.value === model)
+      const current = options.find(one => one.value === value)
       options.splice(limit - 1)
       if (current && !options.includes(current)) options[options.length - 1] = current
     }
-    if (!model) options.unshift({ value: '', label: 'Choose model' })
-    else if (!selected) {
-      const checked = window || state.connectionIssue || state.models.length
-      options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
+    if (!value) options.unshift({ value: '', label: 'Choose model' })
+    else if (!choice) {
+      const checked = window?.model === value || state.connectionIssue || state.models.length
+      options.unshift({ value, label: checked ? `${value} (unavailable)` : value })
     }
     if (overflow) options.push({ value: searchModels, label: 'Search all models…' })
-    return picker({ key: 'model', label, value: model, options, searchable, hideTrigger: !state.settingsOpen,
+    return picker({ key: 'model', label, value, options, searchable, hideTrigger: !state.settingsOpen,
       onSelect: value => overflow && value === searchModels ? actions.setOpenMenu({ key: 'model' }) : actions.setModel(value) })
   }
   const mainEffort = native ? undefined : currentEffort

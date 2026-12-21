@@ -151,9 +151,10 @@ test('a reload keeps the unedited chat Off when another chat changed the default
   await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
   expect(f.state().preferences).toMatchObject({ enabled: false, mode: 'subagent' })
   expect(f.writes).toEqual([])
-  await command($, 'full')
   const ui = await mount($)
   await ui.press({ key: 'settings' })
+  expect((await ui.find({ key: 'model' }))?.props.value).toBe('kimi-k3.1-pro:cloud')
+  await command($, 'full')
   expect((await ui.find({ key: 'model' }))?.props.value).toBe('kimi-k3.1-pro:cloud')
   await ui.unmount()
 })
@@ -424,19 +425,23 @@ test('clicking the Desktop model opens an inline picker that closes on selection
 })
 
 test('terminal /ollama model and the active model name open the same searchable pane', async ($, on) => {
-  const f = setup(on, { ...initial, preferences: { ...initial.preferences, mode: 'subagent' } })
+  const preferences = { enabled: true, mode: 'subagent' as const, model: null }
+  const f = setup(on, { ...initial, preferences })
+  f.values.set('preferences:ui-test', { version: 2, value: preferences })
   const opened: unknown[] = []
   const closed: string[] = []
   on('ui.open', (_, e) => { opened.push(e); return { value: { isPlaced: true } } })
   on('ui.close', (_, e) => { closed.push(e.id); return { value: undefined } })
   f.http((_, e) => reply({ capabilities: ['tools'], models: e.url === 'https://ollama.com/api/tags'
-    ? ['flash', 'flash:1017'].map(name => ({ name, capabilities: ['tools'] })) : [] }))
+    ? ['inkling-2-small', 'kimi-k3.1-pro', 'flash', 'flash:1017'].map(name => ({ name, capabilities: ['tools'] })) : [] }))
   expect(await command($, 'model')).toEqual({})
   await f.clock.settle()
   expect(opened).toMatchObject([{ id: 'ollama-model', focus: true, closeOnEscape: true }])
   const ui = await $.ui.mount({ plugin: 'ollama', surface: 'terminal', component: 'Pane', requestId: 'ollama-model',
     props: { title: 'Ollama models', placement: 'inline', isFocused: true, bodyColumns: 80, scroll: { offset: 0, bodyRows: 10 }, view: {} } })
   expect((await ui.find({ key: 'model-search' }))?.props.autoFocus).toBe(true)
+  expect((await ui.find({ key: 'model-option-kimi-k3.1-pro:cloud' }))?.props.label).toContain('✓')
+  expect((await ui.find({ key: 'model-option-inkling-2-small:cloud' }))?.props.label).not.toContain('✓')
   expect(await ui.find({ key: 'model-option-flash:cloud' })).toBeDefined()
   expect(await ui.find({ key: 'model-option-flash:1017-cloud' })).toBeUndefined()
   await ui.input({ key: 'model-search', kind: 'change', text: '1017' })

@@ -1,5 +1,5 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { pinChat, route } from './settings'
+import { modelForMode, pinChat, route } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
@@ -293,7 +293,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: 'ollama-model' }, async ($, e) => {
     const state = await getChat($, 'cached')
-    const { model } = state.route
+    const model = modelForMode(state.preferences, 'full')
     const query = state.pickerQuery
     const { options } = modelOptions(state.models, model, !!query?.trim())
     return pickerMenu($, e, { key: 'model', query }, { key: 'model', label: 'Ollama · Full', value: model, options, searchable: true,
