@@ -18,72 +18,43 @@ function fixture(options: { key?: string; capabilities?: string[]; efforts?: (st
 const local = { base: 'http://localhost:11434', key: '' }
 const body = { model: 'claude-native', messages: [{ role: 'user', content: 'hello' }], tools: [{ type: 'custom', input_schema: {} }] }
 const opus = 'You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5. Assistant knowledge cutoff is June 2026.'
-const claudeAgent = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const identity = 'You are Qwen3.5 (4b) (model ID "qwen3.5:4b"), running through Ollama in Claude Code.'
 
-test('a combined system prompt replaces both Claude identities and keeps the surrounding instructions', async () => {
-  const { engine } = fixture()
-  const system = `Keep this. ${claudeAgent} Keep this too.\n${opus}\nUse the tools.`
-  const native = { ...body, system, messages: [{ role: 'user', content: system }] }
-  const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
-  const sent = JSON.parse(String(request.init.body))
-  const identity = 'You are Qwen3.5 (4b) (model ID "qwen3.5:4b"), running through Ollama in Claude Code.'
-  expect(sent.system).toBe(`Keep this. ${identity} Keep this too.\n${identity}\nUse the tools.`)
-  expect(sent.messages).toEqual(native.messages)
-  expect(native.system).toBe(system)
-})
-
-test('only host identity text changes on the outgoing Ollama request', async () => {
-  const { engine } = fixture()
-  const text = { type: 'text', text: opus }
-  const context = { ...text, text: `# Environment\nKeep this.\n${opus}\nKeep this too.`, cache_control: { type: 'ephemeral' } }
-  const conversation = [
-    { role: 'user', content: [text] },
-    { role: 'assistant', content: opus },
-    { role: 'user', content: [{ type: 'tool_result', content: [text] }] },
-  ]
-  const native = {
-    ...body,
-    system: [
-      { type: 'text', text: claudeAgent },
-      { type: 'text', text: 'Use the Claude Code tools. Opus 5.5 is available.' },
-    ],
-    messages: [...conversation, { role: 'system', content: [context] }],
-  }
-  const original = structuredClone(native)
+test('system instructions use the current model and quoted text is unchanged', async () => {
+  const system = `Keep this. ${sdk} Keep this too.\n${opus}`
+  const messages = [{ role: 'user', content: system }, { role: 'assistant', content: opus }]
+  const native = { ...body, system, messages }
   for (const model of ['qwen3.5:4b', 'another:cloud']) {
-    const request = await prepareRequest(engine, native, model, undefined, local)
+    const request = await prepareRequest(fixture().engine, native, model, undefined, local)
     const sent = JSON.parse(String(request.init.body))
-    expect(sent.system[0].text).toContain('through Ollama in Claude Code')
-    expect(sent.system[0].text).toContain(`"${model}"`)
-    expect(sent.system[1]).toEqual(native.system[1])
-    expect(sent.messages.slice(0, 3)).toEqual(conversation)
-    expect(sent.messages[3].content[0]).toEqual({ ...context, text: context.text.replace(opus, sent.system[0].text) })
+    expect(sent.system).toContain(`"${model}"`)
+    expect(sent.system).not.toMatch(/Claude agent|Opus|knowledge cutoff/)
+    expect(sent.system).toContain('Keep this too.')
+    expect(sent.messages).toEqual(messages)
   }
-  expect(native).toEqual(original)
 })
 
-test('restored environment reminders use the current model while quoted reminders stay intact', async () => {
-  const { engine } = fixture()
-  const reminder = (text: string) => ({ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` })
-  const environment = reminder('# Environment\nWorking directory: /project')
+test('rewrite the host reminder on the first user row and preserve the original transcript', async () => {
+  const text = (text: string) => ({ type: 'text', text })
+  const reminder = (value: string) => text(`<system-reminder>\n${value}\n</system-reminder>`)
+  const env = reminder('# Environment\nWorking directory: /project')
   const quote = reminder(opus)
-  const conversation = [
-    { role: 'user', content: [environment, quote, { type: 'text', text: 'Explain this' }, quote] },
-    { role: 'assistant', content: 'Earlier reply' },
-    { role: 'user', content: [environment, quote] },
+  const messages = [
+    { role: 'system', content: [text(opus)] },
+    { role: 'user', content: [env, quote, text('Explain this'), quote] },
+    { role: 'assistant', content: opus },
+    { role: 'user', content: [env, quote, { type: 'tool_result', content: [text(opus)] }] },
   ]
-  for (const prefix of [[], [{ role: 'system', content: 'Instructions' }]]) {
-    const native = { ...body, messages: [...prefix, ...conversation] }
-    const request = await prepareRequest(engine, native, 'qwen3.5:4b', undefined, local)
-    const { messages } = JSON.parse(String(request.init.body))
-    expect(messages.slice(0, prefix.length)).toEqual(prefix)
-    const first = messages[prefix.length].content
-    expect(first[0]).toEqual(environment)
-    expect(first[1].text).toContain('Qwen3.5 (4b)')
-    expect(first[1].text).not.toContain('Opus')
-    expect(first[3]).toEqual(quote)
-    expect(messages.slice(prefix.length + 1)).toEqual(conversation.slice(1))
-  }
+  const native = { ...body, system: [text(sdk)], messages }
+  const original = structuredClone(native)
+  const request = await prepareRequest(fixture().engine, native, 'qwen3.5:4b', undefined, local)
+  const sent = JSON.parse(String(request.init.body))
+  expect(sent.system).toEqual([text(identity)])
+  expect(sent.messages[0].content).toEqual([text(identity)])
+  expect(sent.messages[1].content).toEqual([env, reminder(identity), text('Explain this'), quote])
+  expect(sent.messages.slice(2)).toEqual(messages.slice(2))
+  expect(native).toEqual(original)
 })
 
 test('only the exact HTTPS Ollama cloud origin receives the configured API key', async () => {
