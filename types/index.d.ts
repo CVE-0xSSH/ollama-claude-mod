@@ -51,7 +51,7 @@ declare module 'claude-code' {
     'ollama': {
       view: Shaped<ViewState>
       windowOwner: Shaped<{ previous?: string; written?: string }>
-      privacy: Shaped<{ telemetry: boolean; classifier: boolean }>
+      privacy: Shaped<{ telemetry: boolean; classifier: boolean; traffic?: boolean; connectors?: boolean }>
     }
   }
 }

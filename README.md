@@ -44,7 +44,15 @@ In **Full**, WebFetch sends the URL, including the path and query string, to [Ol
 
 After Claude Code checks tool permissions, the plugin handles WebFetch without sending the hostname to [Anthropic’s domain blocklist](https://code.claude.com/docs/en/data-usage#webfetch-domain-safety-check). It rejects embedded credentials, IP addresses, single-label hosts and common local domain suffixes. Use WebFetch permission rules to restrict access to specific sites.
 
-While **Full** is active, the plugin asks Claude Code to pause usage telemetry. It respects existing environment settings. Claude Code can still contact Anthropic for account and connector services and send events queued before the plugin loaded. To [disable nonessential traffic](https://code.claude.com/docs/en/data-usage#telemetry-services) from startup, run `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude`.
+**Full** holds back [claude.ai connectors](https://code.claude.com/docs/en/mcp#disable-claudeai-connectors) and Claude Artifacts. If you switch into Full, the plugin blocks their tools. It cannot cancel requests already in progress or close existing connections. You can still use MCP servers configured directly in Claude Code.
+
+The plugin asks Claude Code to pause [nonessential traffic](https://code.claude.com/docs/en/env-vars) and connector discovery while Full is active. It respects existing environment settings. Claude Code can request feature flags, check quota, list connectors and queue telemetry before plugins load. To start the terminal with these checks disabled, run
+
+```sh
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=false claude
+```
+
+These startup settings apply to all modes in that process and also disable features such as automatic updates and Remote Control. Signed-in Claude Code can still contact Anthropic for your profile, managed settings and policy limits. Full mode cannot guarantee zero traffic to Anthropic.
 
 Switching providers or servers within a chat can send earlier messages and tool results to the new destination. Start a fresh chat to keep that history separate.
 

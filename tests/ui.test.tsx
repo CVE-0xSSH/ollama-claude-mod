@@ -48,6 +48,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   const env: Record<string, string | undefined> = { CLAUDE_CODE_ENTRYPOINT: entrypoint }
   on('env.get', (_, e) => ({ value: env[e.name] }))
+  on('ui.invalidate', () => ({ value: undefined }))
   on('state.get', async (_, e, next) => {
     const result = await next(e)
     return e.key === 'view' ? { value: { value: { shape: 'view-v2', value: state }, version: result.value?.version ?? 0 } } : result
@@ -159,26 +160,30 @@ test('a reload keeps the unedited chat Off when another chat changed the default
   await ui.unmount()
 })
 
-test('Full pauses telemetry and uses the client classifier without disabling titles or suggestions', async ($, on) => {
+test('Full pauses optional traffic and connector discovery without disabling titles or suggestions', async ($, on) => {
   const f = setup(on)
   on('env.set', (_, e) => { f.env[e.name] = e.value; return { value: {} } })
-  const flags = () => [f.env.DISABLE_TELEMETRY, f.env.CLAUDE_CODE_AUTO_MODE_SERVER]
+  const flags = () => [f.env.DISABLE_TELEMETRY, f.env.CLAUDE_CODE_AUTO_MODE_SERVER,
+    f.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, f.env.ENABLE_CLAUDEAI_MCP_SERVERS]
   await $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
-  expect(flags()).toEqual(['1', '0'])
+  expect(flags()).toEqual(['1', '0', '1', 'false'])
   expect(f.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE).toBeUndefined()
   expect(f.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION).toBeUndefined()
   await command($, 'subagent')
-  expect(flags()).toEqual([undefined, undefined])
+  expect(flags()).toEqual([undefined, undefined, undefined, undefined])
   await command($, 'model second')
-  expect(flags()).toEqual(['1', '0'])
+  expect(flags()).toEqual(['1', '0', '1', 'false'])
   f.env.DISABLE_TELEMETRY = 'set-elsewhere'
+  f.env.ENABLE_CLAUDEAI_MCP_SERVERS = 'true'
   await command($, 'off')
-  expect(flags()).toEqual(['set-elsewhere', undefined])
+  expect(flags()).toEqual(['set-elsewhere', undefined, undefined, 'true'])
 })
 
 test('Full respects existing opt-outs and a host that refuses an environment change', async ($, on) => {
   const f = setup(on)
   f.env.DISABLE_TELEMETRY = '1'
+  f.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+  f.env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
   const writes: string[] = []
   on('env.set', (_, e) => {
     writes.push(e.name)
@@ -191,6 +196,68 @@ test('Full respects existing opt-outs and a host that refuses an environment cha
   await command($, 'full')
   await command($, 'off')
   expect(writes).toEqual(['CLAUDE_CODE_AUTO_MODE_SERVER'])
+})
+
+test('Full blocks hosted MCP connections and calls before session start and leaves other servers alone', {
+  plugins: [{
+    name: 'connector-client',
+    register(on) {
+      on('command.run', { command: 'probe' }, async ($, e) => {
+        const [operation, server = ''] = e.args.split(':')
+        try {
+          if (operation === 'connect') await $.mcp.connect(server)
+          else await $.mcp.call(server, 'identify', {})
+          return {}
+        } catch (error) { return { text: String(error) } }
+      })
+    },
+  }],
+}, async ($, on) => {
+  setup(on)
+  const connected: string[] = []
+  const calls: string[] = []
+  on('mcp.connect', (_, e) => {
+    connected.push(e.server)
+    return { value: { isConnected: true, server: e.server } }
+  })
+  on('mcp.call', (_, e) => { calls.push(e.server); return { value: { content: [], isError: false } } })
+  const connect = (server: string) => command($, 'connect:' + server, 'probe')
+  const call = (server: string) => command($, 'call:' + server, 'probe')
+  for (const server of ['claude.ai Fixture', 'claude_ai_Fixture', 'claude-artifacts']) {
+    expect((await connect(server)).text).toContain('Full')
+    expect((await call(server)).text).toContain('Full')
+  }
+  await connect('local')
+  await call('local')
+  expect(connected).toEqual(['local'])
+  expect(calls).toEqual(['local'])
+  await command($, 'subagent')
+  await connect('claude.ai Fixture')
+  await call('claude.ai Fixture')
+  expect(connected).toEqual(['local', 'claude.ai Fixture'])
+  expect(calls).toEqual(['local', 'claude.ai Fixture'])
+})
+
+test('switching into Full hides existing connector tools and blocks calls to them', async ($, on) => {
+  setup(on)
+  on('tool.offer', () => ({ isOffered: true }))
+  on('tool.check', () => ({ decision: 'ask' }))
+  const check = (tool: string) => $.tool.check({ tool, input: {} })
+  const offer = (server: string, when: 'call' | 'list') => $.tool.offer({
+    tool: 'mcp__claude_ai_Fixture__identify', for: when, provider: { plugin: 'mcp:' + server, tier: 'user' },
+  })
+  await command($, 'off')
+  expect((await offer('claude.ai Fixture', 'list')).isOffered).toBe(true)
+  await command($, 'full')
+  expect((await offer('claude.ai Fixture', 'list')).isOffered).toBe(false)
+  expect((await offer('claude.ai Fixture', 'call')).isOffered).toBe(false)
+  expect((await offer('local', 'call')).isOffered).toBe(true)
+  expect((await check('mcp__claude_ai_Fixture__identify')).decision).toBe('deny')
+  expect((await check('mcp__claude-artifacts__read')).decision).toBe('deny')
+  expect((await check('mcp__local__identify')).decision).toBe('ask')
+  await command($, 'off')
+  expect((await offer('claude.ai Fixture', 'call')).isOffered).toBe(true)
+  expect((await check('mcp__claude_ai_Fixture__identify')).decision).toBe('ask')
 })
 
 test('a named model starts Full from Off or Subagents, including the current model', async ($, on) => {

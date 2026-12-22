@@ -44,7 +44,11 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
   if (starting) refreshedSession = owner
   try {
     const chat = await getChat($)
-    if (starting) await syncPrivacy($, chat.route.mode === 'full')
+    if (starting) {
+      await syncPrivacy($, chat.route.mode === 'full')
+      if (chat.route.mode === 'full') $.ui.invalidate('tool.offer')
+      else resumeConnectors($)
+    }
     const connection = await getConnection($, chat.endpoint)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {
@@ -108,7 +112,12 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   if (prepared?.info instanceof Error) throw prepared.info
   const saved = await saveChat($, id, patch.model ? { ...patch, enabled: true, mode: 'full' } : patch, chat)
   if (selection !== undefined && id === await $.session.id()) {
-    await syncPrivacy($, saved.route.mode === 'full')
+    const full = saved.route.mode === 'full'
+    await syncPrivacy($, full)
+    if (full !== (chat.route.mode === 'full')) {
+      $.ui.invalidate('tool.offer')
+      if (!full) resumeConnectors($)
+    }
     if (saved.route.worker !== chat.route.worker) $.ui.invalidate('tool.describe')
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
@@ -165,7 +174,46 @@ async function usesOllamaLauncher($: EngineInterface): Promise<boolean> {
 let launched: boolean | undefined
 const isLaunched = async ($: EngineInterface) => launched ??= await usesOllamaLauncher($)
 
+const connectorDenied = 'Ollama Full mode blocks Anthropic-hosted connectors.'
+const heldConnectors = new Set<string>()
+
+async function blockConnectors($: EngineInterface) {
+  return !await isLaunched($) && (await getChat($, 'cached')).route.mode === 'full'
+}
+
+// Only release servers the host tried to start and this plugin held. The
+// host still enforces its own settings and asks the connection hook again.
+function resumeConnectors($: EngineInterface) {
+  for (const server of heldConnectors) {
+    heldConnectors.delete(server)
+    void $.mcp.connect(server).catch(() => undefined)
+  }
+}
+
 export const register: Register = on => {
+  // Connector discovery can precede session.start. Guard the actual handshake
+  // independently of the launch flags, including Claude's Artifacts server.
+  on('mcp.connect', { server: /^(?:claude\.ai |claude_ai_|claude-artifacts$)/ }, async ($, e, next) => {
+    if (!await blockConnectors($)) return next(e)
+    if (next.origin.plugin === 'engine') heldConnectors.add(e.server)
+    return { deny: connectorDenied }
+  }).catch(() => ({ deny: connectorDenied }))
+
+  // Switching to Full can leave an existing connection open. Withhold its
+  // tools at both list and call time, and cover direct plugin MCP calls.
+  on('tool.offer', { provider: { plugin: /^mcp:(?:claude\.ai |claude-artifacts$)/ } }, async ($, e, next) => {
+    if (await isLaunched($)) return next(e)
+    if ((await getChat($, 'cached')).route.mode === 'full') return { isOffered: false, breakPromptCache: true }
+    return { ...await next(e), breakPromptCache: true }
+  }).catch(() => ({ isOffered: false }))
+  // A plugin or settings hook can use a tool the model wasn't offered.
+  on('tool.check', { tool: /^mcp__(?:claude_ai_|claude-artifacts__)/ }, async ($, e, next) =>
+    await blockConnectors($) ? { decision: 'deny', reason: connectorDenied } : next(e))
+    .catch(() => ({ decision: 'deny', reason: connectorDenied }))
+  on('mcp.call', { server: /^(?:claude\.ai |claude_ai_|claude-artifacts$)/ }, async ($, e, next) =>
+    await blockConnectors($) ? { deny: connectorDenied } : next(e))
+    .catch(() => ({ deny: connectorDenied }))
+
   // Claude Code caches this description. On resume it can have a different
   // one on record, including an Ollama description when the chat is now Off.
   let described: { owner: string; worker: string } | undefined
@@ -209,6 +257,7 @@ export const register: Register = on => {
     selectionVersion++
     if (refreshedSession === e.sessionId) {
       refreshedSession = ''
+      heldConnectors.clear()
       refreshVersion++
     }
     if (e.reason === 'clear') await prepareBranch($, e.sessionId, true).catch(() => undefined)
