@@ -94,15 +94,21 @@ export async function prepareRequest(
   const capabilities = known ?? await showModel($, connection, model)
   // Omit an unsupported override so Ollama resolves its own model default.
   const supportedEffort = effort !== undefined && capabilities.efforts.includes(effort) ? effort : undefined
+  // Session titles carry their JSON schema alongside Claude's effort.
+  const format = body.output_config?.format
+  const named = supportedEffort && !['on', 'off'].includes(supportedEffort) ? supportedEffort : undefined
   // Ollama gives an explicit thinking switch precedence over named effort.
   // Clear Claude's switch in this copy; the original remains intact for native requests.
   const request = {
     ...body,
-    // Claude Code includes Anthropic account and device IDs in metadata.
+    // Keep Anthropic account and device IDs, diagnostics and alternative
+    // Claude models out of requests to the selected Ollama model.
     metadata: undefined,
+    diagnostics: undefined,
+    fallbacks: undefined,
     messages: capabilities.vision ? body.messages : textOnlyMessages(body.messages),
     thinking: undefined,
-    output_config: supportedEffort && !['on', 'off'].includes(supportedEffort) ? { effort: supportedEffort } : undefined,
+    output_config: format || named ? { format, effort: named } : undefined,
   }
   return {
     url: `${connection.base}/v1/messages`,

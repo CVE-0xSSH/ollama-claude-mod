@@ -158,16 +158,18 @@ test('a reload keeps the unedited chat Off when another chat changed the default
   await ui.unmount()
 })
 
-test('Full pauses usage telemetry and terminal titles only while selected', async ($, on) => {
+test('Full pauses telemetry and uses the client classifier without disabling titles or suggestions', async ($, on) => {
   const f = setup(on)
   on('env.set', (_, e) => { f.env[e.name] = e.value; return { value: {} } })
-  const flags = () => [f.env.DISABLE_TELEMETRY, f.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE]
+  const flags = () => [f.env.DISABLE_TELEMETRY, f.env.CLAUDE_CODE_AUTO_MODE_SERVER]
   await $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
-  expect(flags()).toEqual(['1', '1'])
+  expect(flags()).toEqual(['1', '0'])
+  expect(f.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE).toBeUndefined()
+  expect(f.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION).toBeUndefined()
   await command($, 'subagent')
   expect(flags()).toEqual([undefined, undefined])
   await command($, 'model second')
-  expect(flags()).toEqual(['1', '1'])
+  expect(flags()).toEqual(['1', '0'])
   f.env.DISABLE_TELEMETRY = 'set-elsewhere'
   await command($, 'off')
   expect(flags()).toEqual(['set-elsewhere', undefined])
@@ -182,9 +184,12 @@ test('Full respects existing opt-outs and a host that refuses an environment cha
     return { value: { deny: 'managed' } }
   })
   await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
-  expect((await $.tool.judge({ tool: 'Bash', input: {}, tool_use_id: 'call' })).decision).toBe('ask')
   await command($, 'off')
-  expect(writes).toEqual(['CLAUDE_CODE_DISABLE_TERMINAL_TITLE'])
+  expect(writes).toEqual(['CLAUDE_CODE_AUTO_MODE_SERVER'])
+  f.env.CLAUDE_CODE_AUTO_MODE_SERVER = '1'
+  await command($, 'full')
+  await command($, 'off')
+  expect(writes).toEqual(['CLAUDE_CODE_AUTO_MODE_SERVER'])
 })
 
 test('a named model starts Full from Off or Subagents, including the current model', async ($, on) => {

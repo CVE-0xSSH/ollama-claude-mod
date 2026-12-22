@@ -29,6 +29,15 @@ const server = createServer(async (req, res) => {
   }
   const last = body.messages.findLast(message => message.role === 'user')?.content
   const prompt = JSON.stringify(last)
+  // The client classifier issues a separate, non-streaming Messages request.
+  if (!body.stream && prompt?.includes('auto-check-')) {
+    const text = prompt.includes('auto-check-invalid') ? 'invalid verdict'
+      : prompt.includes('<severity>') ? '<severity>1</severity>' : '<block>no'
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      id: 'msg_' + requests.length, type: 'message', role: 'assistant', model: body.model,
+      content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 8 },
+    }))
+  }
   const searching = body.tools?.some(tool => tool.name === 'web_search')
   let tool
   if (prompt?.includes('delegate-once')) {
@@ -36,6 +45,8 @@ const server = createServer(async (req, res) => {
     tool = { name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Test', prompt: child, run_in_background: false } }
   } else if (prompt?.includes('search-once')) {
     tool = { name: 'WebSearch', input: { query: 'fixture query' } }
+  } else if (prompt?.includes('auto-check-')) {
+    tool = { name: 'Bash', input: { command: 'node -e "console.log(42)" | wc -c' } }
   }
   const worker = last === 'child' || Array.isArray(last) && last.some(block => block.text === 'child')
   const block = tool ? { type: 'tool_use', id: 'toolu_test_' + requests.length, name: tool.name, input: {} } : { type: 'text', text: '' }
@@ -66,12 +77,13 @@ const server = createServer(async (req, res) => {
   res.end()
 })
 
-async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent' } = {}) {
+async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent', auto = false } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
   const child = spawn('claude', ['-p', ...(shortThreads ? ['--plugin-dir', resolve('scripts/fixtures/threads')] : []),
     '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
     '--setting-sources', 'user', '--input-format', 'stream-json', '--output-format', 'stream-json',
-    '--tools', tools, '--allowedTools', tools, '--max-turns', '4', ...(resume ? ['--resume', resume] : [])], {
+    '--tools', tools, ...(auto ? ['--permission-mode', 'auto'] : ['--allowedTools', tools]),
+    '--max-turns', '4', ...(resume ? ['--resume', resume] : [])], {
     cwd: home, timeout: 30000, stdio: ['pipe', 'pipe', 'inherit'],
     env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), DISABLE_AUTOUPDATER: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_TETHER_LIVE: '1',
@@ -171,6 +183,25 @@ async function testWebSearch() {
   requests.length = 0
 }
 
+async function testAutoMode() {
+  const model = 'fixture:cloud'
+  for (const verdict of ['allow', 'invalid']) {
+    requests.length = 0
+    await chat([`/ollama model ${model}`, `auto-check-${verdict}`], { tools: 'Bash', auto: true })
+    assert.deepEqual([...new Set(routes())], [model])
+    const checks = requests.slice(1, -1)
+    assert.ok(checks.length > 0)
+    for (const { body } of checks) {
+      assert.ok(!body.stream && !body.tools?.length && !body.metadata)
+      assert.match(JSON.stringify(body.messages), /console\.log/)
+    }
+    const result = requests.at(-1).body.messages.flatMap(m => m.content).find(b => b.type === 'tool_result')
+    assert.equal(Boolean(result.is_error), verdict === 'invalid')
+    if (verdict === 'allow') assert.equal(result.content.trim(), '3')
+  }
+  requests.length = 0
+}
+
 async function testAgentRefresh() {
   requests.length = 0
   const session = await chat(['/ollama off', 'baseline', 'steady', '/ollama model before:cloud', '/ollama subagent', 'before',
@@ -205,6 +236,7 @@ try {
   requests.length = 0
 
   await testWebSearch()
+  await testAutoMode()
   const parent = await chat(['/ollama off', 'one', '/reload-plugins', 'two', '/ollama model test:cloud',
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])
   assert.deepEqual(routes(), ['Claude', 'Claude', 'Claude', 'test:cloud', 'Claude', 'test:cloud', 'Claude'])

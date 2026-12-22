@@ -5,7 +5,7 @@ import { getConnection, OllamaConnectionError, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, readView, saveChat, updateView } from './runtime'
 import { modeLabels, renderUI, renderWelcome } from './ui'
-import { blockBackground, executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress, modelReference } from './route'
 import { syncPrivacy } from './privacy'
@@ -282,20 +282,6 @@ export const register: Register = on => {
   // The host skips a failed hook unless the registration catches it.
   on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
     .catch(() => ({ deny: 'Could not verify the Ollama route for this request.' }))
-
-  // Only calls that still need auto mode's classifier reach this hook.
-  // Ask the user instead of sending the transcript for a permission decision.
-  on('tool.judge', async ($, e, next) => {
-    if (await isLaunched($) || !await blockBackground($, e.agentId)) return next(e)
-    return { decision: 'ask', reason: 'Ollama Full mode uses manual approval for tools that need an auto-mode check.' }
-  }).catch(() => ({ decision: 'deny', reason: 'Could not verify the Ollama route for this tool call.' }))
-
-  // Newer CLIs let us skip preparing the suggestion request altogether.
-  // 2.1.337 only knows about hints and upsells. http.fetch covers both.
-  on('ui.offer', async ($, e, next) => {
-    if (String(e.kind) !== 'suggestion' || await isLaunched($)) return next(e)
-    return await blockBackground($) ? { isShown: false } : next(e)
-  })
 
   on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
     if (!e.props.isLive || e.props.agent || await isLaunched($)) return next(e)

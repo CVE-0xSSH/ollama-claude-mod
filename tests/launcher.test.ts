@@ -15,7 +15,7 @@ for (const [name, host, provider] of [
     on('command.register', (_, e, next) => { effects.push(e.name); return next(e) })
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     on('command.run', { command: 'ollama' }, () => ({ text: 'host command handler' }))
-    on('tool.judge', () => ({ decision: 'deny', reason: 'launcher decision' }))
+    on('env.set', (_, e) => { effects.push(e.name); return { value: {} } })
     let context: readonly string[] | undefined
     on('prompt.submit', (_, e) => { context = e.context; return { text: e.text } })
     on('http.fetch', (_, e) => {
@@ -27,7 +27,6 @@ for (const [name, host, provider] of [
     expect((await $.command.run({ command: 'ollama', args: 'full', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })).text).toBe('host command handler')
     await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' }, context: ['launcher context'] })
     expect(context).toEqual(['launcher context'])
-    expect((await $.tool.judge({ tool: 'Bash', input: {}, tool_use_id: 'call' })).reason).toBe('launcher decision')
     const ui = await $.ui.mount({ plugin: 'ollama', component: 'AbovePrompt', surface: 'terminal', requestId: 'launcher',
       props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 80, scroll: { offset: 0, bodyRows: 20 }, view: {} } })
     expect(await ui.find({ key: 'compact-mode' })).toBeUndefined()

@@ -36,9 +36,11 @@ Each chat remembers its mode, model, effort and Ollama address from the first tu
 
 ## Privacy
 
-In **Full**, the plugin blocks background Claude model requests, including automatic session titles and follow-up suggestions. If auto mode would send the transcript to Claude to check a tool call, Claude Code asks you instead. If nobody can approve the call, it’s denied. Local permission rules still apply.
+In **Full**, Claude Code sends automatic session titles, follow-up suggestions and auto-mode checks to your selected Ollama model. These requests can include the conversation and tool results. If Ollama can’t answer, the plugin won’t fall back to Claude.
 
-While **Full** is active, the plugin asks Claude Code to pause usage telemetry and automatic terminal titles. It respects existing environment settings. Claude Code can still contact Anthropic for account and connector services and send events queued before the plugin loaded. To [disable nonessential traffic](https://code.claude.com/docs/en/data-usage#telemetry-services) from startup, run `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude`.
+Claude Code still applies local permission rules and interprets the model’s verdict. The plugin requests client-side checks by setting [`CLAUDE_CODE_AUTO_MODE_SERVER`](https://code.claude.com/docs/en/env-vars) to `0` when unset. If Claude Code requires server-side checks, it may block a tool call when it can’t get a verdict.
+
+While **Full** is active, the plugin asks Claude Code to pause usage telemetry. It respects existing environment settings. Claude Code can still contact Anthropic for account and connector services and send events queued before the plugin loaded. To [disable nonessential traffic](https://code.claude.com/docs/en/data-usage#telemetry-services) from startup, run `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude`.
 
 Switching providers or servers within a chat can send earlier messages and tool results to the new destination. Start a fresh chat to keep that history separate.
 

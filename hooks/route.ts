@@ -87,6 +87,8 @@ type Body = {
   thread?: { type?: string }
   tools?: Block[]
   messages?: Message[]
+  thinking?: { type?: string }
+  output_config?: { effort?: string; format?: unknown }
 }
 
 export function toolResultsMatch(reply: Message, added: Message[]): boolean {

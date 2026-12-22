@@ -401,17 +401,34 @@ function workerRouteChanged(run: Run): boolean {
 // Between steps, a tool still belongs to the turn that requested it, even
 // after a change of mode. Never use a blank UI as evidence that Full is off.
 async function backgroundRoute($: EngineInterface, loop: string) {
-  const { owner, route, workers, ollamaThread } = await getChat($)
+  const { owner, route, endpoint, workers, ollamaThread } = await getChat($)
   const turnId = history.get(historyKey(owner, MAIN))?.turnId
   const turn = loop !== MAIN ? agents.get(loop) : turnId ? turns.get(turnId) : undefined
   const mode = turn?.mode === 'full' ? 'full' : route.mode
-  return { mode, turn, workers, ollamaThread }
+  return { mode, turn, workers, ollamaThread, owner, model: route.main, endpoint }
 }
 
-export async function blockBackground($: EngineInterface, loop = MAIN) {
-  const run = inFlight.get(loop)
-  const mode = run ? run.mode : (await backgroundRoute($, loop)).mode
-  return !mode || mode === 'full'
+// Claude Code owns the prompt and interprets the answer, including auto
+// mode's verdict. Never write to turn history or fail the chat for this call.
+async function sendBackground(
+  $: EngineInterface, body: Body, next: Fetch[2],
+  turn?: Run, idle?: Awaited<ReturnType<typeof backgroundRoute>>,
+) {
+  if (!body.model || body.model === 'default') return { deny: CHOOSE_NATIVE }
+  if (!body.messages?.length || body.thread && body.thread.type !== 'create') return { deny: BLOCKED }
+  if (body.tools?.some(tool => tool.allowed_domains?.length || tool.blocked_domains?.length)) return { deny: BLOCKED }
+  if (turn && (turn.mode !== 'full' || turn.failure || workerRouteChanged(turn))) return { deny: BLOCKED }
+  try {
+    const model = turn?.model ?? idle?.model
+    const connection = turn ? turn.connection : idle && await getConnection($, idle.endpoint)
+    if (!model || !connection || turn?.modelInfo instanceof Error) return { deny: BLOCKED }
+    // A first-stage check can have just 64 tokens for the verdict.
+    const effort = body.thinking?.type === 'disabled' ? 'off' : undefined
+    const { url, init } = await prepareRequest($, { ...body, thread: undefined }, model, effort, connection, turn?.modelInfo)
+    if (next.signal.aborted || turn?.retired || !turn && idle?.owner !== await $.session.id()) return { deny: 'Request cancelled.' }
+    const response = await next({ url, init })
+    return response.value && !response.value.ok ? { deny: BLOCKED } : response
+  } catch { return { deny: BLOCKED } }
 }
 
 // A thrown hook can let the host continue with the original request.
@@ -504,19 +521,25 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
 
   const beta = headers['anthropic-beta'] ?? ''
   const kind = headers['x-claude-1p-request-class']
+  const serverOnly = !body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined)
   const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
-    headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' ||
-    (!body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined))
-  if (!tagged && side && !search) return nativeRequest(body, changed)
+    headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' || serverOnly
 
-  if (!run) {
+  if (!run && !idle?.turn) {
     if (agent && (!idle || idle.workers?.some(w => w.agentId === agent))) {
       return { deny: 'Cannot verify the subagent’s Ollama settings after a reload. Rerun this subagent.' }
     }
     if (!loop && [...inFlight.values()].some(r => r.forked && (r.model || r.failure))) {
       return { deny: 'Cannot match this request to one subagent. Rerun the affected subagents separately.' }
     }
-    return nativeRequest(body, changed)
+  }
+  // Titles, suggestions and the client classifier can all arrive outside a
+  // model step with no identifying headers, even on the main chat's model.
+  if (!run || (!tagged && side && !search)) {
+    if (mode !== 'full') return nativeRequest(body, changed)
+    const turn = run ?? idle?.turn
+    if (tagged || search || serverOnly || (!turn && loop !== MAIN)) return { deny: BLOCKED }
+    return sendBackground($, body, next, turn, idle)
   }
 
   // WebFetch can ask a different model a bare question inside a step.
