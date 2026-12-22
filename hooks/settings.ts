@@ -7,11 +7,15 @@ const modeDefaults: Record<Mode, string> = { subagent: 'inkling-2-small:cloud', 
 // A null model follows the mode. A string is the user's choice, even when it matches a preset.
 export const initial: SavedPreferences = { enabled: true, mode: 'subagent', model: null }
 
+export function modelForMode(p: SavedPreferences, mode = p.mode) {
+  return p.model ?? modeDefaults[mode]
+}
+
 // The UI, prompt checks and execution all interpret a chat the same way.
 // Off keeps the last model and effort available in settings.
 export function route(p: SavedPreferences) {
   const mode = p.enabled ? p.mode : 'off'
-  const model = p.model ?? modeDefaults[p.mode]
+  const model = modelForMode(p)
   return { mode, model, main: mode === 'full' ? model : '', worker: p.enabled ? model : '' } as const
 }
 
@@ -168,7 +172,10 @@ export async function savePreferences($: EngineInterface, sessionId: string, pat
   }
   // Capture and validate the complete edit before waiting or writing anything.
   const { mode, model } = patch
-  const edits = fields.filter(field => Object.hasOwn(patch, field)).map(field => ({ field, value: patch[field] }))
+  // Write the validated model before activating Full. A failed model write
+  // must never enable routing to a previously saved model.
+  const order = model && patch.enabled ? fields.toReversed() : fields
+  const edits = order.filter(field => Object.hasOwn(patch, field)).map(field => ({ field, value: patch[field] }))
   if (edits.some(({ field, value }) => !validField(field, value) || field === 'model' && typeof value === 'string' && !value.trim())) throw new Error('Invalid chat preference changes.')
   const chatKey = key(sessionId)
   const releaseDefaults = await lock('defaults')

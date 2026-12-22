@@ -70,6 +70,7 @@ export function parseShow(show: Show): Pick<OllamaModel, 'vision' | 'contextLeng
 
 type Block = {
   type: string
+  name?: string
   text?: string
   signature?: string
   id?: string

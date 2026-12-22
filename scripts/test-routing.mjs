@@ -28,30 +28,50 @@ const server = createServer(async (req, res) => {
     assert.equal(body.thread, undefined)
   }
   const last = body.messages.findLast(message => message.role === 'user')?.content
-  const delegate = JSON.stringify(last)?.includes('delegate-once')
+  const prompt = JSON.stringify(last)
+  const searching = body.tools?.some(tool => tool.name === 'web_search')
+  let tool
+  if (prompt?.includes('delegate-once')) {
+    const child = prompt.includes('delegate-once-search') ? 'search-once' : 'child'
+    tool = { name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Test', prompt: child, run_in_background: false } }
+  } else if (prompt?.includes('search-once')) {
+    tool = { name: 'WebSearch', input: { query: 'fixture query' } }
+  }
   const worker = last === 'child' || Array.isArray(last) && last.some(block => block.text === 'child')
-  const block = delegate ? { type: 'tool_use', id: 'toolu_test_' + requests.length, name: 'Agent', input: {} } : { type: 'text', text: '' }
-  const delta = delegate
-    ? { type: 'input_json_delta', partial_json: JSON.stringify({ subagent_type: 'general-purpose', description: 'Test', prompt: 'child', run_in_background: false }) }
-    : { type: 'text_delta', text: worker ? 'worker-ok' : 'ok' }
+  const block = tool ? { type: 'tool_use', id: 'toolu_test_' + requests.length, name: tool.name, input: {} } : { type: 'text', text: '' }
+  const delta = tool
+    ? { type: 'input_json_delta', partial_json: JSON.stringify(tool.input) }
+    : { type: 'text_delta', text: worker ? 'worker-ok' : searching ? 'search-ok' : 'ok' }
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const send = (type, data = {}) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)
   send('message_start', { message: { id: 'msg_' + requests.length, type: 'message', role: 'assistant', model: body.model,
     content: [], usage: { input_tokens: 10, output_tokens: 0 } } })
-  send('content_block_start', { index: 0, content_block: block })
-  send('content_block_delta', { index: 0, delta })
-  send('content_block_stop', { index: 0 })
-  send('message_delta', { delta: { stop_reason: delegate ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } })
+  let index = 0
+  function content(content_block, delta) {
+    send('content_block_start', { index, content_block })
+    if (delta) send('content_block_delta', { index, delta })
+    send('content_block_stop', { index })
+    index++
+  }
+  if (searching) {
+    const id = 'srvtoolu_' + requests.length
+    content({ type: 'server_tool_use', id, name: 'web_search', input: {} },
+      { type: 'input_json_delta', partial_json: '{"query":"fixture query"}' })
+    content({ type: 'web_search_tool_result', tool_use_id: id,
+      content: [{ type: 'web_search_result', title: 'Fixture', url: 'https://example.org/fixture' }] })
+  }
+  content(block, delta)
+  send('message_delta', { delta: { stop_reason: tool ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } })
   send('message_stop')
   res.end()
 })
 
-async function chat(prompts, { resume, parent, side, shortThreads, host } = {}) {
+async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent' } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
   const child = spawn('claude', ['-p', ...(shortThreads ? ['--plugin-dir', resolve('scripts/fixtures/threads')] : []),
     '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
     '--setting-sources', 'user', '--input-format', 'stream-json', '--output-format', 'stream-json',
-    '--tools', 'Agent', '--allowedTools', 'Agent', '--max-turns', '4', ...(resume ? ['--resume', resume] : [])], {
+    '--tools', tools, '--allowedTools', tools, '--max-turns', '4', ...(resume ? ['--resume', resume] : [])], {
     cwd: home, timeout: 30000, stdio: ['pipe', 'pipe', 'inherit'],
     env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), DISABLE_AUTOUPDATER: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_TETHER_LIVE: '1',
@@ -132,6 +152,25 @@ async function testModeSwitches() {
   requests.length = 0
 }
 
+async function testWebSearch() {
+  const model = 'fixture:cloud'
+  await chat([`/ollama model ${model}`, 'search-once', '/ollama subagent', 'delegate-once-search', '/ollama off', 'search-once'],
+    { shortThreads: true, tools: 'Agent,WebSearch' })
+  assert.deepEqual(routes(), [model, model, model, 'Claude', model, model, model, 'Claude', 'Claude', 'Claude', 'Claude'])
+  for (const index of [1, 5, 9]) {
+    const { body } = requests[index]
+    assert.equal(body.tools[0].name, 'web_search')
+    assert.match(JSON.stringify(body.messages), /fixture query/)
+    const reply = requests[index + 1].body.messages.findLast(m => m.role === 'user')
+    const result = reply.content.find(b => b.type === 'tool_result')
+    assert.equal(result.tool_use_id, 'toolu_test_' + index)
+    assert.match(JSON.stringify(result.content), /example\.org\/fixture/)
+    assert.match(JSON.stringify(result.content), /search-ok/)
+    assert.ok(!result.is_error)
+  }
+  requests.length = 0
+}
+
 async function testAgentRefresh() {
   requests.length = 0
   const session = await chat(['/ollama off', 'baseline', 'steady', '/ollama model before:cloud', '/ollama subagent', 'before',
@@ -165,6 +204,7 @@ try {
   assert.deepEqual(routes(), ['kimi-k3.1-pro:cloud', 'kimi-k3.1-pro:cloud'])
   requests.length = 0
 
+  await testWebSearch()
   const parent = await chat(['/ollama off', 'one', '/reload-plugins', 'two', '/ollama model test:cloud',
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])
   assert.deepEqual(routes(), ['Claude', 'Claude', 'Claude', 'test:cloud', 'Claude', 'test:cloud', 'Claude'])
@@ -186,7 +226,7 @@ try {
   assert.deepEqual([...new Set(routes())], ['Claude'])
   requests.length = 0
   // Without a parent ID a side chat starts Off, even when new chats use Full.
-  await chat(['side', '/ollama model side:cloud', '/ollama full', 'switch'], { resume: await copy(), side: true })
+  await chat(['side', '/ollama model side:cloud', 'switch'], { resume: await copy(), side: true })
   assert.deepEqual(routes(), ['Claude', 'side:cloud'])
   await testAgentRefresh()
   console.log('CLI routing passed')

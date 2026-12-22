@@ -1,14 +1,15 @@
 import type { EngineInterface, RenderElement, RenderInput } from 'claude-code'
-import type { Mode, ModelWindow, OpenMenu, Thinking, ViewState } from '../types'
-import type { route } from './settings'
+import type { Mode, ModelWindow, OllamaModel, OpenMenu, Thinking, ViewState } from '../types'
+import { modelForMode, type route } from './settings'
 import { chevronSvg } from './icons'
 import { pickerMenu } from './menu'
 import type { Menu } from './menu'
-import { displayName, modelChoices, modelLabel } from './catalog'
+import { displayName, isCloudModel, modelOptions } from './catalog'
 
 const HELD_OFF = 'Claude answered instead of Ollama because your organization hasn’t approved this plugin. Ask an administrator to enable it in managed settings.'
 
 type UIActions = {
+  showTerminalModels: () => Promise<void>
   setMode: (mode: Mode | 'never') => Promise<void>
   setModel: (model: string) => Promise<void>
   setEffort: (effort: Thinking | undefined) => Promise<void>
@@ -63,6 +64,20 @@ function subagentLabel(models: string[], main: string) {
   const distinct = new Set(models).size
   if (distinct > 1) return `${count} · ${distinct} models`
   return first === main ? count : `${count} · ${displayName(first)}`
+}
+
+// Welcome's model and plan are read-only. Draw the active Ollama route
+// without attributing its requests to the Claude account's billing plan.
+export function renderWelcome($: EngineInterface, e: RenderInput<'Welcome'>, model: string, showModels: () => Promise<void>, selected?: OllamaModel) {
+  const { Box, Button, Text } = $.ui.resolve(e)
+  const cloud = selected?.isCloud ?? isCloudModel(model)
+  return <Box flexDirection="column" paddingX={1}>
+    <Text><Text weight="bold">Claude Code</Text> <Text dimColor>v{e.props.version}</Text></Text>
+    <Button key="welcome-model" plain onPress={showModels}>
+      <Text wrap="truncate-end">{displayName(model)} · {cloud ? 'Ollama Cloud' : 'Ollama'}</Text>
+    </Button>
+    {e.props.cwd ? <Text dimColor wrap="truncate-end">{e.props.cwd}</Text> : null}
+  </Box>
 }
 
 export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>, state: ViewState & { route: ReturnType<typeof route> }, actions: UIActions) {
@@ -120,27 +135,30 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const native = mode === 'subagent'
   const modelId = !preferences.enabled ? '' : native ? await $.session.model().catch(() => '') : model
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
+  const showModels = isTerminal ? actions.showTerminalModels : () => actions.setOpenMenu(openRow === 'model' ? null : { key: 'model' })
   const subagents = state.workers && subagentLabel(state.workers.map(worker => worker.model), native ? '' : modelId)
   const notice = state.notice || (preferences.enabled || state.settingsOpen ? state.connectionIssue : undefined)
   const warning = state.routingWarning
   function modelControl(label?: string) {
+    const value = modelForMode(preferences, 'full')
     const searchable = !isDesktop || openRow === 'model'
-    const rows = isDesktop || openRow === 'model' ? modelChoices(state.models, model) : selected ? [selected] : []
+    const rows = isTerminal && openRow !== 'model' && selected?.name === value ? [selected] : state.models
+    const { options, hiddenVersions } = modelOptions(rows, value, searchable && (isDesktop || !!state.openMenu?.query?.trim()))
+    const current = options.find(one => one.value === value)
     // Desktop rejects the entire bar if a Select has more than 64 options.
-    const limit = selectLimit - (selected ? 0 : 1)
-    const overflow = !searchable && rows.length > limit
+    const limit = selectLimit - (current ? 0 : 1)
+    const overflow = !searchable && (options.length > limit || hiddenVersions)
     if (overflow) {
-      rows.length = limit - 1
-      if (selected && !rows.includes(selected)) rows[rows.length - 1] = selected
+      options.splice(limit - 1)
+      if (current && !options.includes(current)) options[options.length - 1] = current
     }
-    const options = rows.map(one => ({ value: one.name, label: modelLabel(one) }))
-    if (!model) options.unshift({ value: '', label: 'Choose model' })
-    else if (!selected) {
-      const checked = window || state.connectionIssue || state.models.length
-      options.unshift({ value: model, label: checked ? `${model} (unavailable)` : model })
+    if (!value) options.unshift({ value: '', label: 'Choose model' })
+    else if (!current) {
+      const checked = window?.model === value || state.connectionIssue || state.models.length
+      options.unshift({ value, label: checked ? `${value} (unavailable)` : value })
     }
     if (overflow) options.push({ value: searchModels, label: 'Search all models…' })
-    return picker({ key: 'model', label, value: model, options, searchable,
+    return picker({ key: 'model', label, value, options, searchable, hideTrigger: !state.settingsOpen,
       onSelect: value => overflow && value === searchModels ? actions.setOpenMenu({ key: 'model' }) : actions.setModel(value) })
   }
   const mainEffort = native ? undefined : currentEffort
@@ -150,7 +168,10 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
     <Box key="ollama-bar" flexDirection="column" paddingX={1} rowGap={isTerminal ? 0 : 0.5}>
       <Box key="summary" flexDirection="row" alignItems="center" flexWrap="wrap" columnGap={1}>
         <Box flexDirection="row" alignItems="center" flexWrap="wrap" columnGap={1} flexGrow={1} flexShrink={1} minWidth={0}>
-          {summary ? <Text key="summary-status" weight="bold" color={native ? 'claude' : undefined} wrap="truncate-end">{summary}</Text> : null}
+          {native ? <Text key="summary-status" weight="bold" color="claude" wrap="truncate-end">{summary}</Text> : null}
+          {mode === 'full' ? <Button key="summary-status" plain onPress={showModels}>
+            <Text weight="bold" wrap="truncate-end">{summary}</Text>
+          </Button> : null}
           {preferences.enabled && summaryEffort ? <Text key="summary-effort" dimColor wrap="truncate-end">{summaryEffort}</Text> : null}
           {subagents ? <Text key="summary-subagents" dimColor wrap="truncate-end">{subagents}</Text> : null}
         </Box>
@@ -176,9 +197,10 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
         <Text key="held-off" color="warning">{HELD_OFF}</Text>
       ) : null}
       {notice ? <Text key="notice">{notice}</Text> : null}
+      {!state.settingsOpen && openRow === 'model' ? modelControl() : null}
       {state.settingsOpen ? (
         <Box key="settings-panel" flexDirection="column" paddingTop={isDesktop ? 'md' : undefined} rowGap={settingsGap}>
-          {!openRow || openRow === 'model' ? field('Model', modelControl, openRow === 'model') : null}
+          {!openRow || openRow === 'model' ? field(mode === 'full' ? 'Model' : 'Model (Full)', modelControl, openRow === 'model') : null}
           {efforts.length > 0 && (!openRow || openRow === 'effort') ? field('Effort', label => picker({ key: 'effort', label, value: currentEffort ?? '',
             options: efforts.map(value => ({ value, label: effortLabels[value] })),
             onSelect: value => actions.setEffort(value === selected?.defaultEffort ? undefined : value as Thinking) })) : null}

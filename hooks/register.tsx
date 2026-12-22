@@ -1,13 +1,15 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { pinChat, route } from './settings'
+import { modelForMode, pinChat, route } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, readView, saveChat, updateView } from './runtime'
-import { modeLabels, renderUI } from './ui'
+import { modeLabels, renderUI, renderWelcome } from './ui'
 import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress, modelReference } from './route'
+import { pickerMenu } from './menu'
+import { modelOptions } from './catalog'
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : 'Could not save this change. Try again.'
@@ -17,8 +19,10 @@ let refreshVersion = 0
 let selectionVersion = 0
 let refreshedSession = ''
 
-async function desktopSession($: EngineInterface): Promise<boolean> {
-  return await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop' || (await $.session.surfaces()).includes('desktop')
+async function commandSurface($: EngineInterface) {
+  if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return 'desktop'
+  const surfaces = await $.session.surfaces()
+  return surfaces.includes('desktop') ? 'desktop' : surfaces.includes('terminal') ? 'terminal' : undefined
 }
 
 // A model confirmed by /api/show can be missing from /api/tags.
@@ -76,17 +80,32 @@ async function openSettings($: EngineInterface, view: 'desktop' | 'settings' | '
   }
 }
 
+// A command leaves the keyboard in the composer. Only a pane can request
+// focus on open, so the terminal picker gets its own search field.
+async function showTerminalModels($: EngineInterface, owner?: string) {
+  if (owner !== undefined && await $.session.id() !== owner) return
+  await updateView($, current => ({ ...current, settingsOpen: false, openMenu: null, pickerQuery: '' }))
+  const opened = await $.ui.open({ id: 'ollama-model', title: 'Ollama models', focus: true, closeOnEscape: true, rows: 12 }).catch(() => undefined)
+  if (!opened?.isPlaced) {
+    // An unplaced pane can otherwise appear later on a different surface.
+    await $.ui.close({ id: 'ollama-model' }).catch(() => undefined)
+    return openSettings($, 'model')
+  }
+  void refresh($, 'picker').catch(() => undefined)
+}
+
 async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: string) {
   const chat = await getChat($, 'cached')
   const id = chat.owner
   if (owner !== undefined && owner !== id) return chat
-  const selection = patch.model ? ++selectionVersion : undefined
+  // A later mode change must also win over a pending model lookup.
+  const selection = patch.model || 'enabled' in patch ? ++selectionVersion : undefined
   const connection = patch.model ? await getConnection($, chat.endpoint) : undefined
   const prepared = connection && patch.model ? await lookupWindow($, connection, patch.model) : undefined
   if (id !== await $.session.id() || selection && selection !== selectionVersion) return getChat($, 'cached')
   if (prepared?.info instanceof Error) throw prepared.info
-  const saved = await saveChat($, id, patch, chat)
-  if (('enabled' in patch || patch.model) && id === await $.session.id()) {
+  const saved = await saveChat($, id, patch.model ? { ...patch, enabled: true, mode: 'full' } : patch, chat)
+  if (selection !== undefined && id === await $.session.id()) {
     if (saved.route.worker !== chat.route.worker) $.ui.invalidate('tool.describe')
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
@@ -212,7 +231,9 @@ export const register: Register = on => {
     try {
       const [command, ...rest] = e.args.trim().split(/\s+/)
       if (!command || (command === 'model' && !rest.length)) {
-        await openSettings($, await desktopSession($) ? 'desktop' : command === 'model' ? 'model' : 'settings')
+        const surface = await commandSurface($)
+        if (command === 'model' && surface === 'terminal') await showTerminalModels($)
+        else await openSettings($, surface === 'desktop' ? 'desktop' : command === 'model' ? 'model' : 'settings')
         return {}
       }
       let saved
@@ -223,7 +244,6 @@ export const register: Register = on => {
       } else throw new Error('Use /ollama model [MODEL], /ollama full, /ollama subagent, or /ollama off.')
       if (await $.env.get('CLAUDE_CODE_ENTRYPOINT') === 'claude-desktop') return {}
       const { mode, model } = saved.route
-      if (command === 'model') return { text: `Ollama model · ${model}`, isTextDisplayOnly: true }
       if (mode === 'off') return { text: 'Ollama off · Claude runs this chat and its subagents.', isTextDisplayOnly: true }
       return { text: `Ollama · ${modeLabels[mode]} · ${model}`, isTextDisplayOnly: true }
     } catch (error) { return { text: message(error), isTextDisplayOnly: true, exitCode: 1 } }
@@ -257,12 +277,41 @@ export const register: Register = on => {
   on('session.compact', async ($, e, next) => await isLaunched($) ? next(e) : executionCompact($, e, next))
   on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
 
+  on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
+    if (!e.props.isLive || e.props.agent || await isLaunched($)) return next(e)
+    const { owner, route: { main }, models, routingWarning } = await getChat($, 'cached')
+    if (!main || routingWarning?.model === main && !routingWarning.worker) return next(e)
+    return renderWelcome($, e, main, () => showTerminalModels($, owner), models.find(row => row.name === main))
+  })
+
+  // Move focus with the rows instead of scrolling past the active button.
+  on('ui.key', { component: ['Pane', 'AbovePrompt'], plugin: 'ollama', key: ['up', 'down'] }, async ($, e, next) => {
+    if (e.ctrl || e.meta || e.shift) return next(e)
+    if (e.component === 'Pane' ? e.requestId !== 'ollama-model' : (await readView($)).openMenu?.key !== 'model') return next(e)
+    return next({ ...e, action: e.key === 'up' ? 'abovePrompt:previous' : 'abovePrompt:next' })
+  })
+
+  on('ui.render', { component: 'Pane', requestId: 'ollama-model' }, async ($, e) => {
+    const state = await getChat($, 'cached')
+    const model = modelForMode(state.preferences, 'full')
+    const query = state.pickerQuery
+    const { options } = modelOptions(state.models, model, !!query?.trim())
+    return pickerMenu($, e, { key: 'model', query }, { key: 'model', label: 'Ollama · Full', value: model, options, searchable: true,
+      onSelect: model => change($, { model }, state.owner),
+    }, async openMenu => {
+      if (await $.session.id() !== state.owner) return
+      if (!openMenu) return $.ui.close({ id: 'ollama-model' })
+      await updateView($, current => ({ ...current, pickerQuery: openMenu.query }))
+    })
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     if (e.props.hasSurvey) return next(e)
     const state = await getChat($, 'cached')
     const owner = state.owner
     return renderUI($, e, state, {
+      showTerminalModels: () => showTerminalModels($, owner),
       setMode: value => change($, value === 'never' ? { enabled: false } : { enabled: true, mode: value }, owner),
       setModel: model => change($, { model }, owner),
       setEffort: value => change($, { [state.preferences.mode === 'full' ? 'fullEffort' : 'subagentEffort']: value }, owner),

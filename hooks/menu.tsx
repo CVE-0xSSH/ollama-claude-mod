@@ -7,6 +7,7 @@ export type Menu = {
   value: string
   options: { value: string; label: string }[]
   searchable?: boolean
+  hideTrigger?: boolean
   onSelect: (value: string) => Promise<void>
 }
 
@@ -23,7 +24,7 @@ function soleMatch(options: Menu['options'], query: string) {
   return exact.length === 1 ? exact[0] : undefined
 }
 
-export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt'>, open: OpenMenu | undefined, menu: Menu, setOpen: (open: OpenMenu) => Promise<void>) {
+export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt' | 'Pane'>, open: OpenMenu | undefined, menu: Menu, setOpen: (open: OpenMenu) => Promise<void>) {
   const { Box, Button, Input, Text } = $.ui.resolve(e)
   const { key, label, value, onSelect } = menu
   const selectedLabel = menu.options.find(one => one.value === value)?.label ?? value
@@ -36,7 +37,7 @@ export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt'>, op
   // Ordinary catalogs stay mounted. For large catalogs, spacers preserve the
   // full scroll height while the host moves through a bounded set of buttons.
   const virtual = isOpen && menu.searchable && options.length > 128
-  const viewport = Math.ceil((e.props.scroll?.bodyRows || e.props.maxRows) / rowHeight)
+  const viewport = Math.ceil((e.props.scroll?.bodyRows || (e.component === 'AbovePrompt' ? e.props.maxRows : 12)) / rowHeight)
   const offset = Math.floor((e.props.scroll?.offset ?? 0) / rowHeight)
   const overscan = 16
   const first = virtual ? Math.max(0, Math.min(offset - overscan, options.length - viewport - overscan)) : 0
@@ -50,11 +51,12 @@ export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt'>, op
   )
   return (
     <Box key={`${key}-menu`} flexDirection="column" alignItems="flex-start">
-      <Button key={key} plain={e.surface === 'desktop' ? undefined : true} label={`${title}${isOpen ? ' ▴' : ' ▾'}`}
-        onPress={() => setOpen(isOpen ? null : { key })} />
+      {e.component === 'Pane' ? <Text weight="bold">{label}  <Text dimColor>↑↓ move · Enter select · Esc cancel</Text></Text> :
+        menu.hideTrigger ? null : <Button key={key} plain={e.surface === 'desktop' ? undefined : true} label={`${title}${isOpen ? ' ▴' : ' ▾'}`}
+          onPress={() => setOpen(isOpen ? null : { key })} />}
       {isOpen ? (
         <Box key={`${key}-list`} flexDirection="column" flexShrink={0} paddingX={1} paddingTop={rowGap} rowGap={rowGap}>
-          {menu.searchable ? <Input key={`${key}-search`} placeholder="Search models" value={query} autoFocus submitLabel={e.surface === 'terminal' ? '' : undefined}
+          {menu.searchable ? <Input key={`${key}-search`} placeholder="Search models and versions" value={query} autoFocus submitLabel={e.surface === 'terminal' ? '' : undefined}
             onInput={query => setOpen({ key, query })}
             onSubmit={text => {
               const found = menu.options.filter(one => matches(one, text))

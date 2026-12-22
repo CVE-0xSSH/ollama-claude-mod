@@ -5,6 +5,7 @@
   "description": "Use local or cloud Ollama models for your entire Claude Code chat or just its subagents.",
   "icon": "./assets/ollama.png",
   "types": "./types/index.d.ts",
+  "engines": { "claude-code": ">=2.1.337" },
   "author": {
     "name": "Ollama",
     "url": "https://ollama.com"
