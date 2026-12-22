@@ -38,6 +38,10 @@ function pickerName(model: Choice): string {
   return canonicalModel(model.isCloud ? model.name.replace(/[:-]cloud$/, '') : model.name)
 }
 
+function pickerKey(model: Choice): string {
+  return `${model.isCloud}:${pickerName(model)}`
+}
+
 function recommendation(model: Choice): number {
   if (!model.isCloud) return 2
   const name = pickerName(model)
@@ -48,14 +52,15 @@ function recommendation(model: Choice): number {
 
 export function modelOptions(models: Choice[], selected?: string, showVersions = true) {
   const choices = new Map<string, Choice>()
+  let current = selected ? { name: selected, isCloud: isCloudModel(selected) } : undefined
   for (const model of models) {
-    const key = `${model.isCloud}:${pickerName(model)}`
+    if (model.name === selected) current = model
+    const key = pickerKey(model)
     const previous = choices.get(key)
-    // Keep the selected spelling. Otherwise prefer the bare name over :latest.
-    if (!previous || model.name === selected || (previous.name !== selected && model.name.length < previous.name.length)) {
-      choices.set(key, model)
-    }
+    if (!previous || model.name.length < previous.name.length) choices.set(key, model)
   }
+  // Keep the saved spelling even if the daemon lists only an alias on the same source.
+  if (current && choices.has(pickerKey(current))) choices.set(pickerKey(current), current)
   const rows = [...choices.values()].sort((a, b) => recommendation(a) - recommendation(b) || a.name.localeCompare(b.name))
 
   const cloud = new Set(rows.filter(row => row.isCloud).map(pickerName))

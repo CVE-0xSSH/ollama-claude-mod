@@ -1,5 +1,5 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { pinChat, route } from './settings'
+import { modelForMode, pinChat, route } from './settings'
 import type { OllamaModel, Preferences, ViewState } from '../types'
 import { getConnection, OllamaConnectionError, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
@@ -173,7 +173,7 @@ export const register: Register = on => {
     const result = await next(e)
     if (e.provider.plugin !== 'engine' || await isLaunched($)) return result
     const { owner, route: { worker } } = await getChat($, 'cached')
-    const changed = described?.owner !== owner || described.worker !== worker
+    const changed = !described || described.owner !== owner || described.worker !== worker
     described = { owner, worker }
     const note = worker ? `New subagents are configured to use ${modelReference(worker)} through Ollama. The model argument still takes Claude Code aliases.\n\n` : ''
     return { ...result, description: note + result.description, breakPromptCache: changed || result.breakPromptCache }
@@ -299,7 +299,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: 'ollama-model' }, async ($, e) => {
     const state = await getChat($, 'cached')
-    const { model } = state.route
+    const model = modelForMode(state.preferences, 'full')
     const query = state.pickerQuery
     const { options } = modelOptions(state.models, model, !!query?.trim())
     return pickerMenu($, e, { key: 'model', query }, { key: 'model', label: 'Ollama · Full', value: model, options, searchable: true,
