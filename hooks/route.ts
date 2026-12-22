@@ -85,6 +85,7 @@ type Body = {
   model?: string
   system?: string | Block[]
   thread?: { type?: string }
+  stream?: boolean
   tools?: Block[]
   messages?: Message[]
   thinking?: { type?: string }

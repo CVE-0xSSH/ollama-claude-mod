@@ -540,6 +540,32 @@ test('the untagged auto-mode check preserves its policy, limits, and the host ve
   expect(bodyOf(f.sent[1])).toEqual({ ...check, model: 'ollama-model' })
 })
 
+test('Full routes auto-mode checks that arrive beside their step and still refuses a retry of the step', async () => {
+  const f = fixture()
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check this command' }], max_tokens: 64 }
+  await f.step(f.id, 'claude-native', async model => {
+    // A background agent's check can arrive before the main reply starts.
+    let reply!: (result: FetchResult) => void
+    let main!: Promise<FetchResult>
+    await new Promise<void>(sent => {
+      f.respond = () => { sent(); return new Promise(resolve => { reply = resolve }) }
+      main = f.send(model)
+    })
+    f.respond = () => ok
+    expect(await f.send(model, check)).toBe(ok)
+    reply(ok)
+    expect(await main).toBe(ok)
+    // The host checks a tool while the rest of the reply streams.
+    expect(await f.send(model, check)).toBe(ok)
+    expect((await f.send(model)).deny).toContain('cannot be replayed')
+    expect((await f.send(model, { ...check, stream: true })).deny).toContain('cannot be replayed')
+  })
+  await f.run({ index: 1 })
+  expect(f.sent.map(request => request.url)).toEqual(Array(4).fill(ollama))
+  expect(f.sent.map(request => bodyOf(request).system)).toEqual(['instructions', 'classifier policy', 'classifier policy', 'instructions'])
+  expect(f.logs).toEqual([])
+})
+
 test('background failures stay off Claude and out of the transcript without failing the chat', async () => {
   const f = fixture()
   const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'private transcript' }] }

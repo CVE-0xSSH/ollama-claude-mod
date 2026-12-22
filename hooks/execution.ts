@@ -34,6 +34,8 @@ type Run = {
   ollamaThread?: boolean
   mode?: Mode | 'off'
   request?: 'pending' | 'accepted'
+  // The step's own messages, to tell a retry from a check made beside it.
+  sent?: Body['messages']
   requestId?: string
   routing?: 'confirmed' | 'missed'
   previousWarningTurn?: string
@@ -273,6 +275,7 @@ export async function* executionStep($: EngineInterface, e: Parameters<Hook<'tur
   run.stepModel = e.model
   if (e.model === 'default' && !run.worker) run.resolvedModel = await $.session.model().catch(() => undefined)
   run.request = undefined
+  run.sent = undefined
   run.requestId = undefined
   inFlight.set(loop, run)
   try {
@@ -286,6 +289,7 @@ export async function* executionStep($: EngineInterface, e: Parameters<Hook<'tur
     if (run.request === 'accepted' && !run.failure && !next.signal?.aborted) await fail($, run, 'stream', 'The response was interrupted before it finished.')
     throw error
   } finally {
+    run.sent = undefined
     if (inFlight.get(loop) === run) inFlight.delete(loop)
     if (e.agentId && (run.failure || next.signal?.aborted)) await updateWorker($, e.agentId, e.turnId)
   }
@@ -560,6 +564,11 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   // WebFetch can ask a different model a bare question inside a step.
   // The billing header is optional and says nothing about request ownership.
   if (!compacting && !tools.length && !body.thread) {
+    // Auto mode checks a tool as soon as its call arrives, while the rest of
+    // the reply streams. A background agent's check can also land here.
+    if (mode === 'full' && run.request && !body.stream && JSON.stringify(body.messages) !== JSON.stringify(run.sent)) {
+      return sendBackground($, body, next, run)
+    }
     const expected = run.stepModel === 'default' && body.model !== 'default' ? run.resolvedModel || run.stepModel : run.stepModel
     if (!matchesStepModel(body.model, expected)) return nativeRequest(body, changed)
   }
@@ -577,7 +586,10 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     return run.model ? fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.') : nativeRequest(body, changed)
   }
 
-  if (run.model && !compacting) run.request = 'pending'
+  if (run.model && !compacting) {
+    run.request = 'pending'
+    run.sent = body.messages
+  }
   // Claude can continue its own thread with just a message delta. Only an
   // Ollama reply leaves it with a previous_message_id it cannot resolve.
   const restart = !run.model && run.ollamaThread && !compacting && body.thread?.type === 'continue'
