@@ -13,6 +13,8 @@ const home = await mkdtemp(join(tmpdir(), 'ollama-routing-'))
 const requests = []
 const fetches = []
 const connections = []
+const reads = []
+const servers = ['claude_ai_Fixture', '11111111-1111-4111-8111-111111111111', 'claude-artifacts', 'local']
 const routes = () => requests.map(request => request.provider)
 const agent = body => body.tools?.find(tool => tool.name === 'Agent')
 const server = createServer(async (req, res) => {
@@ -28,6 +30,18 @@ const server = createServer(async (req, res) => {
     if (body.url.endsWith('/unavailable')) return res.writeHead(503).end('cloud disabled')
     if (body.url.endsWith('/malformed')) return res.end('invalid JSON')
     return res.end(JSON.stringify({ title: 'Fixture', content: 'The fixture color is green.', links: [] }))
+  }
+  if (req.url.startsWith('/mcp/')) {
+    if (req.method !== 'POST') return res.writeHead(405).end()
+    const { id, method, params } = JSON.parse(Buffer.concat(chunks))
+    if (method === 'resources/read') reads.push(req.url.slice(5))
+    if (id === undefined) return res.writeHead(202).end()
+    const result = method === 'initialize' ? { protocolVersion: params.protocolVersion, capabilities: { tools: {}, resources: {} },
+      serverInfo: { name: 'fixture', version: '1' } }
+      : method === 'tools/list' ? { tools: [{ name: 'identify', description: 'Fixture', inputSchema: { type: 'object', properties: {} } }] }
+      : method === 'resources/list' ? { resources: [{ uri: 'fixture://resource', name: 'Fixture' }] }
+      : method === 'resources/read' ? { contents: [{ uri: 'fixture://resource', text: 'fixture-resource' }] } : {}
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }))
   }
   if (!req.url.split('?')[0].endsWith('/v1/messages')) return res.writeHead(404).end('{}')
   const bytes = Buffer.concat(chunks)
@@ -46,6 +60,7 @@ const server = createServer(async (req, res) => {
     const text = prompt.includes('The fixture color') ? 'fixture-green'
       : prompt.includes('auto-check-invalid') ? 'invalid verdict'
       : prompt.includes('<severity>') ? '<severity>1</severity>' : '<block>no'
+    server.emit('check')
     return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       id: 'msg_' + requests.length, type: 'message', role: 'assistant', model: body.model,
       content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 8 },
@@ -61,6 +76,8 @@ const server = createServer(async (req, res) => {
   } else if (prompt?.includes('fetch-once-')) {
     const path = prompt.match(/fetch-once-(\w+)/)[1]
     tool = { name: 'WebFetch', input: { url: 'https://example.org/' + path, prompt: 'What color is it?' } }
+  } else if (prompt?.includes('read-once-')) {
+    tool = { name: 'ReadMcpResourceTool', input: { server: prompt.match(/read-once-([\w-]+)/)[1], uri: 'fixture://resource' } }
   } else if (prompt?.includes('auto-check-')) {
     tool = { name: 'Bash', input: { command: 'node -e "console.log(42)" | wc -c' } }
   }
@@ -87,7 +104,12 @@ const server = createServer(async (req, res) => {
     content({ type: 'web_search_tool_result', tool_use_id: id,
       content: [{ type: 'web_search_result', title: 'Fixture', url: 'https://example.org/fixture' }] })
   }
+  // Hold the reply open until the host checks the tool, or for long enough
+  // to show that the check never came.
+  const checked = prompt?.includes('auto-check-early') && tool &&
+    once(server, 'check', { signal: AbortSignal.timeout(3000) }).catch(() => undefined)
   content(block, delta)
+  await checked
   send('message_delta', { delta: { stop_reason: tool ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } })
   send('message_stop')
   res.end()
@@ -100,10 +122,12 @@ server.on('connect', (req, socket) => {
   socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
 })
 
-async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent', auto = false, proxy = false } = {}) {
+async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent', auto = false, proxy = false, connectors = false } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
   const child = spawn('claude', ['-p', ...(shortThreads ? ['--plugin-dir', resolve('scripts/fixtures/threads')] : []),
     '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
+    ...(connectors ? ['--mcp-config', JSON.stringify({ mcpServers: Object.fromEntries(servers.map(name =>
+      [name, { type: 'http', url: url + '/mcp/' + name }])) })] : []),
     '--setting-sources', 'user', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--tools', tools, ...(auto ? ['--permission-mode', 'auto'] : ['--allowedTools', tools]),
     '--max-turns', '4', ...(resume ? ['--resume', resume] : [])], {
@@ -230,7 +254,7 @@ async function testWebFetch() {
 
 async function testAutoMode() {
   const model = 'fixture:cloud'
-  for (const verdict of ['allow', 'invalid']) {
+  for (const verdict of ['allow', 'invalid', 'early']) {
     requests.length = 0
     await chat([`/ollama model ${model}`, `auto-check-${verdict}`], { tools: 'Bash', auto: true })
     assert.deepEqual([...new Set(routes())], [model])
@@ -242,8 +266,22 @@ async function testAutoMode() {
     }
     const result = requests.at(-1).body.messages.flatMap(m => m.content).find(b => b.type === 'tool_result')
     assert.equal(Boolean(result.is_error), verdict === 'invalid')
-    if (verdict === 'allow') assert.equal(result.content.trim(), '3')
+    if (verdict !== 'invalid') assert.equal(result.content.trim(), '3')
   }
+  requests.length = 0
+}
+
+async function testConnectors() {
+  const tools = servers.map(name => `mcp__${name}__identify`).sort()
+  // Full changes the model, not which connections it can use. Desktop names
+  // claude.ai connectors by UUID, and the terminal names them claude.ai.
+  await chat(['/ollama off', 'before', '/ollama model fixture:cloud', 'after', '/clear', ...servers.map(name => 'read-once-' + name)],
+    { tools: 'ReadMcpResourceTool', connectors: true })
+  assert.deepEqual([...new Set(routes())], ['Claude', 'fixture:cloud'])
+  for (const { body } of requests) {
+    assert.deepEqual(body.tools.map(tool => tool.name).filter(name => name.startsWith('mcp__')).sort(), tools)
+  }
+  assert.deepEqual(reads, servers)
   requests.length = 0
 }
 
@@ -283,6 +321,7 @@ try {
   await testWebSearch()
   await testWebFetch()
   await testAutoMode()
+  await testConnectors()
   const parent = await chat(['/ollama off', 'one', '/reload-plugins', 'two', '/ollama model test:cloud',
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])
   assert.deepEqual(routes(), ['Claude', 'Claude', 'Claude', 'test:cloud', 'Claude', 'test:cloud', 'Claude'])

@@ -1,46 +1,30 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, EnvSetResult } from 'claude-code'
+import type { EngineInterface } from 'claude-code'
 
-// The CLI owns these process-wide settings. Keep track of just the ones we
-// set, across chat changes and /reload-plugins, without writing to disk.
-const overrides = atom({ plugin: 'ollama', key: 'privacy' } as const,
-  { telemetry: false, classifier: false }, { shape: 'privacy-v2' })
+// The CLI owns this process-wide setting. Remember whether we set it, across
+// chat changes and /reload-plugins, without writing to disk. Leave telemetry,
+// nonessential traffic and connectors alone: Artifacts, Remote Control and
+// other features stop working without them.
+const overrides = atom({ plugin: 'ollama', key: 'privacy' } as const, { classifier: false }, { shape: 'privacy-v3' })
 let pending = Promise.resolve()
 let requested: boolean | undefined
 
 async function apply($: EngineInterface, full: boolean) {
-  const owned = await read($, overrides)
-  if (!full && !Object.values(owned).some(Boolean)) return
+  const { classifier } = await read($, overrides)
+  if (!full && !classifier) return
 
-  async function flag(ours: boolean, value: string, get: Promise<string | undefined>, set: (value?: string) => Promise<EnvSetResult>) {
-    // Preserve explicit launch settings and changes by other plugins.
-    const current = await get
-    if (current === undefined) return full && !('deny' in await set(value))
-    if (!ours || current !== value) return false
-    return full || 'deny' in await set(undefined)
-  }
-
-  const [telemetry, classifier, traffic, connectors] = await Promise.all([
-    flag(owned.telemetry, '1', $.env.get('DISABLE_TELEMETRY'), value => $.env.set('DISABLE_TELEMETRY', value))
-      .catch(() => owned.telemetry),
-    // Like ollama launch claude, use Claude Code's client classifier. Its
-    // Messages requests go through http.fetch and the CLI owns the verdict.
-    flag(owned.classifier, '0', $.env.get('CLAUDE_CODE_AUTO_MODE_SERVER'), value => $.env.set('CLAUDE_CODE_AUTO_MODE_SERVER', value))
-      .catch(() => owned.classifier),
-    // These can stop later checks and retries. Startup requests may have
-    // already left before a plugin can read the mode of the current chat.
-    flag(!!owned.traffic, '1', $.env.get('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'),
-      value => $.env.set('CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', value)).catch(() => !!owned.traffic),
-    flag(!!owned.connectors, 'false', $.env.get('ENABLE_CLAUDEAI_MCP_SERVERS'),
-      value => $.env.set('ENABLE_CLAUDEAI_MCP_SERVERS', value)).catch(() => !!owned.connectors),
-  ])
-  const flags = { telemetry, classifier, traffic, connectors }
-  if (telemetry !== owned.telemetry || classifier !== owned.classifier ||
-      traffic !== !!owned.traffic || connectors !== !!owned.connectors) await update($, overrides, () => flags)
+  // Like ollama launch claude, use Claude Code's client classifier. Its
+  // Messages requests go through http.fetch and the CLI owns the verdict.
+  // Preserve explicit launch settings and changes by other plugins.
+  const current = await $.env.get('CLAUDE_CODE_AUTO_MODE_SERVER')
+  let ours = classifier && current === '0'
+  if (full && current === undefined) ours = !('deny' in await $.env.set('CLAUDE_CODE_AUTO_MODE_SERVER', '0'))
+  else if (!full && ours) ours = 'deny' in await $.env.set('CLAUDE_CODE_AUTO_MODE_SERVER', undefined)
+  if (ours !== classifier) await update($, overrides, () => ({ classifier: ours }))
 }
 
 // A host can refuse environment changes. Messages routing is independent
-// of these flags.
+// of this setting.
 export function syncPrivacy($: EngineInterface, full: boolean) {
   if (requested === full) return pending
   requested = full
