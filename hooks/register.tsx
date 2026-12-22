@@ -5,7 +5,7 @@ import { getConnection, OllamaConnectionError, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, readView, saveChat, updateView } from './runtime'
 import { modeLabels, renderUI, renderWelcome } from './ui'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, executionWebFetch, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress, modelReference } from './route'
 import { syncPrivacy } from './privacy'
@@ -280,6 +280,10 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => await isLaunched($) ? next(e) : executionComplete($, e, next))
   on('session.compact', async ($, e, next) => await isLaunched($) ? next(e) : executionCompact($, e, next))
   // The host skips a failed hook unless the registration catches it.
+  on('tool.run', { tool: 'WebFetch' }, async ($, e, next) => {
+    if (await isLaunched($)) return next(e)
+    return await executionWebFetch($, e, next.signal) ?? next(e)
+  }).catch(() => ({ deny: 'Could not verify the Ollama route for WebFetch.' }))
   on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
     .catch(() => ({ deny: 'Could not verify the Ollama route for this request.' }))
 

@@ -8,6 +8,7 @@ import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking 
 import { captureWindow, releaseWindow } from './window'
 import { allowNativeModel, isClaudeModel } from './models'
 import { redactResponseBody } from './diagnostics'
+import { webFetch, type WebFetchInput } from './webfetch'
 
 type Fetch = Parameters<Hook<'http.fetch'>>
 type Body = Parameters<typeof toOllamaBody>[0]
@@ -406,6 +407,20 @@ async function backgroundRoute($: EngineInterface, loop: string) {
   const turn = loop !== MAIN ? agents.get(loop) : turnId ? turns.get(turnId) : undefined
   const mode = turn?.mode === 'full' ? 'full' : route.mode
   return { mode, turn, workers, ollamaThread, owner, model: route.main, endpoint }
+}
+
+// tool.run is after permission checks and before the native WebFetch sends
+// the hostname to Anthropic. Only a verified Full turn can send a URL.
+export async function executionWebFetch($: EngineInterface, input: WebFetchInput, signal: AbortSignal) {
+  const loop = input.agentId ?? MAIN
+  const idle = await backgroundRoute($, loop)
+  const turn = inFlight.get(loop) ?? idle.turn
+  if (turn?.mode !== 'full' && idle.mode !== 'full') return
+  if (signal.aborted || turn?.retired) return { deny: 'Request cancelled.' }
+  if (turn?.mode !== 'full' || !turn.connection || !turn.model || turn.failure || workerRouteChanged(turn) ||
+      !turn.modelInfo || turn.modelInfo instanceof Error) return { deny: UNKNOWN_ROUTE }
+  return webFetch($, input, signal, turn.connection, turn.modelInfo)
+    .catch(() => ({ deny: 'Ollama could not complete WebFetch.' }))
 }
 
 // Claude Code owns the prompt and interprets the answer, including auto

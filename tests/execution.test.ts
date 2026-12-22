@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook } from 'claude-code'
 import type { Preferences } from '../types'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, executionWebFetch, forgetChat, recordResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 import { OllamaConnectionError } from '../hooks/ollama'
 
@@ -586,6 +586,81 @@ test('Subagents keeps classifier requests native and omits thinking-only Ollama 
     expect(request.url).toBe(native)
     expect(bodies[index].messages).toEqual([{ role: 'user', content: 'hello' }, followUp])
   }
+})
+
+const page = { url: 'https://example.org/article?q=green', prompt: 'What color is it?' }
+
+test('WebFetch keeps the Full turn’s connection and processes only the requested page in isolation', async () => {
+  const f = fixture('full', true)
+  f.engine.env.get = async key => key === 'OLLAMA_API_KEY' ? 'cloud-key' : undefined
+  await f.run()
+  f.preferences.enabled = false
+  f.preferences.model = 'different-model'
+  f.stored.set(`preferences:${f.id}:endpoint`, 'https://ollama.com')
+  const calls: FetchInput[] = []
+  const content = 'abc' + 'x'.repeat(32_000) + 'more'
+  f.engine.http.fetch = async (url, init) => {
+    calls.push({ url, init })
+    return { ...ok.value, text: JSON.stringify(url === ollama
+      ? { content: [{ type: 'thinking', thinking: 'private' }, { type: 'text', text: 'green' }] }
+      : { title: 'Color', content }) }
+  }
+  const url = 'http://example.org/article?q=green#secret'
+  const answer = await executionWebFetch(f.engine, { ...page, url, offset: 3 }, f.controller.signal)
+  expect(calls.map(c => c.url)).toEqual(['http://127.0.0.1:11434/api/experimental/web_fetch', ollama])
+  for (const call of calls) {
+    expect(call.init?.redirect).toBe('manual')
+    expect(call.init?.headers?.authorization).toBeUndefined()
+  }
+  expect(bodyOf(calls[0])).toEqual({ url: page.url })
+  const body = bodyOf(calls[1])
+  expect(body.model).toBe('ollama-model')
+  expect(body.tools).toBeUndefined()
+  expect(body.messages).toHaveLength(1)
+  expect(JSON.parse(body.messages[0].content)).toEqual({ prompt: page.prompt, title: 'Color', content: 'x'.repeat(32_000) })
+  expect(answer?.result).toMatchObject({ url: page.url, code: 200, bytes: content.length })
+  expect(!answer?.isError && answer?.result?.result).toMatch(/^green.*offset 32003/s)
+  await f.finish(f.id)
+  expect(await executionWebFetch(f.engine, page, f.controller.signal)).toBeUndefined()
+  expect(calls).toHaveLength(2)
+})
+
+test('Full workers use the signed cloud WebFetch endpoint and never follow redirects', async () => {
+  const f = fixture()
+  const agentId = f.id + '-worker'
+  f.engine.env.get = async key => key === 'OLLAMA_API_KEY' ? 'cloud-key' : undefined
+  f.stored.set(`preferences:${f.id}:endpoint`, 'https://ollama.com')
+  await f.run({ agentId })
+  const calls: FetchInput[] = []
+  f.engine.http.fetch = async (url, init) => {
+    calls.push({ url, init })
+    return { ...ok.value, ok: false, status: 307, headers: { location: 'https://elsewhere.test' } }
+  }
+  const answer = await executionWebFetch(f.engine, { ...page, agentId }, f.controller.signal)
+  expect(answer?.deny).toContain('HTTP 307')
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ url: 'https://ollama.com/api/web_fetch',
+    init: { redirect: 'manual', headers: { authorization: 'Bearer cloud-key' } } })
+  await f.finish(agentId, agentId)
+})
+
+test('WebFetch rejects private addresses, invalid offsets and unknown Full routes before sending the URL', async () => {
+  const f = fixture()
+  await f.run()
+  let calls = 0
+  f.engine.http.fetch = async () => { calls++; return ok.value }
+  for (const url of ['not a url', 'file:///etc/hosts', 'https://user:pw@example.org', 'https://localhost',
+    'http://127.1', 'http://[::1]', 'http://169.254.169.254', 'https://intranet', 'https://app.internal.', 'http://printer.local']) {
+    expect((await executionWebFetch(f.engine, { ...page, url }, f.controller.signal))?.deny).toContain('public')
+  }
+  expect((await executionWebFetch(f.engine, { ...page, offset: -1 }, f.controller.signal))?.deny).toContain('offset')
+  expect((await executionWebFetch(f.engine, { ...page, agentId: 'unknown' }, f.controller.signal))?.deny).toBeTruthy()
+  f.controller.abort()
+  expect((await executionWebFetch(f.engine, page, f.controller.signal))?.deny).toContain('cancelled')
+  expect(calls).toBe(0)
+  await f.finish(f.id)
+  const native = fixture('subagent')
+  expect(await executionWebFetch(native.engine, page, native.controller.signal)).toBeUndefined()
 })
 
 const webSearch = { type: 'web_search_20250305', name: 'web_search', max_uses: 8 }

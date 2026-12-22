@@ -29,7 +29,7 @@ export async function getConnection($: EngineInterface, endpoint: string): Promi
   return Object.freeze({ base, key })
 }
 
-function headers(connection: Connection): Record<string, string> {
+export function headers(connection: Connection): Record<string, string> {
   return {
     'content-type': 'application/json',
     ...(connection.base === 'https://ollama.com' && connection.key ? { authorization: `Bearer ${connection.key}` } : {}),

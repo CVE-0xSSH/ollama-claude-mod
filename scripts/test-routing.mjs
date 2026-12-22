@@ -11,12 +11,24 @@ import { gunzipSync } from 'node:zlib'
 
 const home = await mkdtemp(join(tmpdir(), 'ollama-routing-'))
 const requests = []
+const fetches = []
+const connections = []
 const routes = () => requests.map(request => request.provider)
 const agent = body => body.tools?.find(tool => tool.name === 'Agent')
 const server = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   if (req.url === '/api/show') return res.end('{"capabilities":["tools"]}')
+  if (req.url === '/api/experimental/web_fetch') {
+    assert.equal(req.method, 'POST')
+    assert.equal(req.headers.authorization, undefined)
+    assert.equal(req.headers['x-api-key'], undefined)
+    const body = JSON.parse(Buffer.concat(chunks))
+    fetches.push(body)
+    if (body.url.endsWith('/unavailable')) return res.writeHead(503).end('cloud disabled')
+    if (body.url.endsWith('/malformed')) return res.end('invalid JSON')
+    return res.end(JSON.stringify({ title: 'Fixture', content: 'The fixture color is green.', links: [] }))
+  }
   if (!req.url.split('?')[0].endsWith('/v1/messages')) return res.writeHead(404).end('{}')
   const bytes = Buffer.concat(chunks)
   const body = JSON.parse(req.headers['content-encoding'] === 'gzip' ? gunzipSync(bytes) : bytes)
@@ -29,9 +41,10 @@ const server = createServer(async (req, res) => {
   }
   const last = body.messages.findLast(message => message.role === 'user')?.content
   const prompt = JSON.stringify(last)
-  // The client classifier issues a separate, non-streaming Messages request.
-  if (!body.stream && prompt?.includes('auto-check-')) {
-    const text = prompt.includes('auto-check-invalid') ? 'invalid verdict'
+  // The classifier and WebFetch each make a separate, non-streaming request.
+  if (!body.stream && (prompt?.includes('auto-check-') || prompt?.includes('The fixture color'))) {
+    const text = prompt.includes('The fixture color') ? 'fixture-green'
+      : prompt.includes('auto-check-invalid') ? 'invalid verdict'
       : prompt.includes('<severity>') ? '<severity>1</severity>' : '<block>no'
     return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       id: 'msg_' + requests.length, type: 'message', role: 'assistant', model: body.model,
@@ -45,6 +58,9 @@ const server = createServer(async (req, res) => {
     tool = { name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Test', prompt: child, run_in_background: false } }
   } else if (prompt?.includes('search-once')) {
     tool = { name: 'WebSearch', input: { query: 'fixture query' } }
+  } else if (prompt?.includes('fetch-once-')) {
+    const path = prompt.match(/fetch-once-(\w+)/)[1]
+    tool = { name: 'WebFetch', input: { url: 'https://example.org/' + path, prompt: 'What color is it?' } }
   } else if (prompt?.includes('auto-check-')) {
     tool = { name: 'Bash', input: { command: 'node -e "console.log(42)" | wc -c' } }
   }
@@ -77,7 +93,14 @@ const server = createServer(async (req, res) => {
   res.end()
 })
 
-async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent', auto = false } = {}) {
+// Native WebFetch checks the domain outside the model request hook. Catch
+// attempts to connect to Anthropic even when the model base URL is local.
+server.on('connect', (req, socket) => {
+  connections.push(req.url)
+  socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+})
+
+async function chat(prompts, { resume, parent, side, shortThreads, host, tools = 'Agent', auto = false, proxy = false } = {}) {
   const url = 'http://127.0.0.1:' + server.address().port
   const child = spawn('claude', ['-p', ...(shortThreads ? ['--plugin-dir', resolve('scripts/fixtures/threads')] : []),
     '--plugin-dir', resolve('dist/ollama'), '--verbose', '--strict-mcp-config',
@@ -90,6 +113,7 @@ async function chat(prompts, { resume, parent, side, shortThreads, host, tools =
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
       CLAUDE_CODE_HOST_SESSION_ID: 'local_' + crypto.randomUUID(), CLAUDE_CODE_SIDE_CHAT: side ? '1' : undefined,
       CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS: parent,
+      ...(proxy && { HTTPS_PROXY: url, HTTP_PROXY: url, NO_PROXY: 'localhost,127.0.0.1' }),
       ANTHROPIC_BASE_URL: url + '/native', ANTHROPIC_API_KEY: 'fixture', OLLAMA_HOST: host ?? url },
   })
   const done = once(child, 'close')
@@ -183,6 +207,27 @@ async function testWebSearch() {
   requests.length = 0
 }
 
+async function testWebFetch() {
+  const model = 'fixture:cloud'
+  const paths = ['article', 'unavailable', 'malformed']
+  await chat([`/ollama model ${model}`, ...paths.map(path => 'fetch-once-' + path)], { tools: 'WebFetch', proxy: true })
+  assert.deepEqual(connections, [])
+  assert.deepEqual(fetches, paths.map(path => ({ url: 'https://example.org/' + path })))
+  assert.deepEqual(routes(), Array(7).fill(model))
+  const extraction = requests[1].body
+  assert.ok(!extraction.stream && !extraction.tools && !extraction.metadata)
+  assert.equal(extraction.messages.length, 1)
+  assert.match(JSON.stringify(extraction.messages), /What color is it\?/)
+  assert.match(JSON.stringify(extraction.messages), /The fixture color is green/)
+  for (const i of [2, 4, 6]) {
+    const reply = requests[i].body.messages.findLast(m => m.role === 'user')
+    const result = reply.content.find(b => b.type === 'tool_result')
+    assert.equal(Boolean(result.is_error), i !== 2)
+    assert.match(JSON.stringify(result.content), i === 2 ? /fixture-green/ : /Ollama/)
+  }
+  requests.length = 0
+}
+
 async function testAutoMode() {
   const model = 'fixture:cloud'
   for (const verdict of ['allow', 'invalid']) {
@@ -236,6 +281,7 @@ try {
   requests.length = 0
 
   await testWebSearch()
+  await testWebFetch()
   await testAutoMode()
   const parent = await chat(['/ollama off', 'one', '/reload-plugins', 'two', '/ollama model test:cloud',
     '/ollama subagent', 'delegate-once', '/ollama full', 'three', '/ollama off', 'four'])
