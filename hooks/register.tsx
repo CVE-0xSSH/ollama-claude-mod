@@ -44,7 +44,9 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
   if (starting) refreshedSession = owner
   try {
     const chat = await getChat($)
-    if (starting) await syncPrivacy($, chat.route.mode === 'full')
+    // The chat or its mode can change during that read. The setting is shared,
+    // so apply the current selection.
+    if (starting) await syncPrivacy($, (await getChat($, 'cached')).route.mode === 'full')
     const connection = await getConnection($, chat.endpoint)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {

@@ -30,6 +30,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   let state = structuredClone(initialState)
   let sessionId = 'ui-test'
   let connectionRead: (() => Promise<unknown>) | undefined
+  let viewWrite: (() => Promise<unknown>) | undefined
   let failedStoreKey = ''
   const values = new Map<string, unknown>([['preferences:ui-test', { version: 1, value: state.preferences }], ['connection-v1', state.endpoint]])
   const writes: string[] = []
@@ -56,6 +57,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   on('state.set', async (_, e, next) => {
     const result = await next(e)
     if (e.key === 'view' && result.value?.isSet) state = structuredClone(e.value.value)
+    if (e.key === 'view') await viewWrite?.()
     return result
   })
   on('store.get', async (_, e) => {
@@ -74,6 +76,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     http: (handler: Hook<'http.fetch'>) => { fetch = handler },
     session: (id: string) => { sessionId = id },
     connection: (read: () => Promise<unknown>) => { connectionRead = read },
+    viewWrite: (write?: () => Promise<unknown>) => { viewWrite = write },
     state: () => state,
     resetState: () => { state = { ...state, models: [], endpoint: '' } },
     failStore: (key: string) => { failedStoreKey = key },
@@ -191,6 +194,27 @@ test('Full respects an existing classifier setting and a host that refuses to ch
   await command($, 'off')
   expect(writes).toBe(1)
 })
+
+for (const change of ['session', 'mode'] as const) {
+  test(`a slow startup cannot apply Full’s classifier setting after a newer ${change} turns it off`, async ($, on) => {
+    const f = setup(on)
+    on('env.set', (_, e) => { f.env[e.name] = e.value; return { value: {} } })
+    f.values.set('preferences:other', { version: 1, value: { ...initial.preferences, enabled: false } })
+    let release: (() => void) | undefined
+    f.viewWrite(() => new Promise<void>(resolve => { release = resolve }))
+    f.resetState()
+    const startup = $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
+    while (!release) await f.clock.settle()
+    f.viewWrite()
+    if (change === 'session') {
+      f.session('other')
+      await $.classic.SessionStart({ source: 'resume', session_id: 'other' })
+    } else await command($, 'off')
+    release()
+    await startup
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined()
+  })
+}
 
 test('a failed native request or WebFetch keeps its own error', {
   plugins: [{
