@@ -566,6 +566,37 @@ test('Full routes auto-mode checks that arrive beside their step and still refus
   expect(f.logs).toEqual([])
 })
 
+test('short background answers turn thinking off for every model', async () => {
+  for (const values of [['high', false], ['low', 'high'], undefined]) {
+    const f = fixture()
+    const show = { ...ok.value, text: JSON.stringify({ capabilities: ['tools', 'thinking'], thinking: values && { values } }) }
+    f.engine.http.fetch = async () => show
+    await f.run()
+    await f.send('claude-sonnet-5', { messages: [{ role: 'user', content: 'check' }], max_tokens: 64, thinking: { type: 'disabled' } })
+    expect(bodyOf(f.sent[0]).thinking).toBeUndefined()
+    expect(bodyOf(f.sent[1]).thinking).toEqual({ type: 'disabled' })
+  }
+})
+
+test('switching to Full leaves a running turn’s checks and WebFetch on the route it started with', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }] }
+  for (const [mode, worker] of [['off', false], ['off', true], ['subagent', false]] as const) {
+    const f = fixture(mode === 'off' ? 'full' : mode)
+    if (mode === 'off') f.preferences.enabled = false
+    const agentId = worker ? f.id + '-worker' : undefined
+    await f.run({ agentId })
+    f.preferences.enabled = true
+    f.preferences.mode = 'full'
+    expect(await executionWebFetch(f.engine, { ...page, agentId }, f.controller.signal)).toBeUndefined()
+    expect(await f.send('claude-sonnet-5', check, agentId)).toBe(ok)
+    expect(f.sent.map(request => request.url)).toEqual([native, native])
+    await f.finish(agentId ?? f.id, agentId)
+    // The next turn starts in Full.
+    expect(await f.send('claude-sonnet-5', check)).toBe(ok)
+    expect(f.sent.at(-1)?.url).toBe(ollama)
+  }
+})
+
 test('background failures stay off Claude and out of the transcript without failing the chat', async () => {
   const f = fixture()
   const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'private transcript' }] }
@@ -681,9 +712,16 @@ test('WebFetch rejects private addresses, invalid offsets and unknown Full route
   }
   expect((await executionWebFetch(f.engine, { ...page, offset: -1 }, f.controller.signal))?.deny).toContain('offset')
   expect((await executionWebFetch(f.engine, { ...page, agentId: 'unknown' }, f.controller.signal))?.deny).toBeTruthy()
-  f.controller.abort()
-  expect((await executionWebFetch(f.engine, page, f.controller.signal))?.deny).toContain('cancelled')
+  const cancelled = new AbortController()
+  cancelled.abort()
+  expect((await executionWebFetch(f.engine, page, cancelled.signal))?.deny).toContain('cancelled')
   expect(calls).toBe(0)
+  // Cancel while the model is reading the page.
+  f.engine.http.fetch = async url => {
+    if (url === ollama) f.controller.abort()
+    return { ...ok.value, text: JSON.stringify(url === ollama ? { content: [{ type: 'text', text: 'late' }] } : { content: 'page' }) }
+  }
+  expect((await executionWebFetch(f.engine, page, f.controller.signal))?.deny).toContain('cancelled')
   await f.finish(f.id)
   const native = fixture('subagent')
   expect(await executionWebFetch(native.engine, page, native.controller.signal)).toBeUndefined()

@@ -404,12 +404,12 @@ function workerRouteChanged(run: Run): boolean {
 
 // Titles can precede the first step, and suggestions can outlive the last.
 // Between steps, a tool still belongs to the turn that requested it, even
-// after a change of mode. Never use a blank UI as evidence that Full is off.
+// after a change of mode in either direction. Never use a blank UI as
+// evidence that Full is off.
 async function backgroundRoute($: EngineInterface, loop: string) {
   const { owner, route, endpoint, workers, ollamaThread } = await getChat($)
-  const turnId = history.get(historyKey(owner, MAIN))?.turnId
-  const turn = loop !== MAIN ? agents.get(loop) : turnId ? turns.get(turnId) : undefined
-  const mode = turn?.mode === 'full' ? 'full' : route.mode
+  const turn = loop !== MAIN ? agents.get(loop) : [...turns.values()].findLast(run => run.sessionId === owner)
+  const mode = turn?.mode ?? route.mode
   return { mode, turn, workers, ollamaThread, owner, model: route.main, endpoint }
 }
 
@@ -442,7 +442,7 @@ async function sendBackground(
     const connection = turn ? turn.connection : idle && await getConnection($, idle.endpoint)
     if (!model || !connection || turn?.modelInfo instanceof Error) return { deny: BLOCKED }
     // A first-stage check can have just 64 tokens for the verdict.
-    const effort = body.thinking?.type === 'disabled' ? 'off' : undefined
+    const effort = body.thinking?.type === 'disabled' ? 'least' : undefined
     const { url, init } = await prepareRequest($, { ...body, thread: undefined }, model, effort, connection, turn?.modelInfo)
     if (next.signal.aborted || turn?.retired || !turn && idle?.owner !== await $.session.id()) return { deny: 'Request cancelled.' }
     const response = await next({ url, init })

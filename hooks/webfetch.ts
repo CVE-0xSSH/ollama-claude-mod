@@ -49,9 +49,11 @@ export async function webFetch(
     }) }],
     max_tokens: 2048, stream: false,
   }
-  const request = await prepareRequest($, body, model.name, 'off', connection, model)
+  const request = await prepareRequest($, body, model.name, 'least', connection, model)
   if (signal.aborted) return { deny: 'Request cancelled.' }
   const answer = await $.http.fetch(request.url, { ...request.init, redirect: 'manual', timeoutMs: 120_000 })
+  // The host's fetch takes no signal, so drop an answer that came too late.
+  if (signal.aborted) return { deny: 'Request cancelled.' }
   if (!answer.ok) return { deny: `Ollama could not process the page (HTTP ${answer.status}).` }
   const blocks = JSON.parse(answer.text)?.content
   const text = Array.isArray(blocks) && blocks.filter(b => b?.type === 'text' && typeof b.text === 'string')
