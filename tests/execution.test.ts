@@ -727,6 +727,36 @@ test('WebFetch rejects private addresses, invalid offsets and unknown Full route
   expect(await executionWebFetch(native.engine, page, native.controller.signal)).toBeUndefined()
 })
 
+test('a step still running from another chat never lends its route to this chat', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }], max_tokens: 64 }
+  for (const enabled of [false, true]) {
+    const f = fixture()
+    const other = f.id + '-other'
+    const agentId = f.id + '-worker'
+    f.stored.set(`preferences:${other}`, { version: 1, value: { ...f.preferences, enabled } })
+    f.stored.set(`preferences:${other}:endpoint`, 'http://other:11434')
+    await f.step(agentId, 'claude-native', async () => {
+      await f.step(f.id, 'claude-native', async model => {
+        await f.send(model)
+        f.setSessionId(other)
+        const urls: string[] = []
+        f.engine.http.fetch = async url => {
+          urls.push(url)
+          return { ...ok.value, text: JSON.stringify(url === ollama ? { content: [{ type: 'text', text: 'green' }] } : { content: 'page' }) }
+        }
+        // Either chat could have sent these, so neither route is safe.
+        expect((await executionWebFetch(f.engine, page, f.controller.signal))?.deny).toContain('cancelled')
+        expect((await f.send('claude-native', check)).deny).toContain('cancelled')
+        expect(urls).toEqual([])
+        expect(f.sent).toHaveLength(1)
+        // A worker is known by its ID and keeps its own route.
+        expect((await executionWebFetch(f.engine, { ...page, agentId }, f.controller.signal))?.result).toBeDefined()
+      })
+    }, agentId)
+    await f.finish(agentId, agentId)
+  }
+})
+
 const webSearch = { type: 'web_search_20250305', name: 'web_search', max_uses: 8 }
 const query = { messages: [{ role: 'user', content: 'search' }], tools: [webSearch], stream: true }
 

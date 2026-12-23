@@ -413,6 +413,12 @@ async function backgroundRoute($: EngineInterface, loop: string) {
   return { mode, turn, workers, ollamaThread, owner, model: route.main, endpoint }
 }
 
+// A main step can still be running when the chat changes. Its requests look
+// like the new chat's, so neither route is safe. A worker has its own ID.
+function fromAnotherChat(turn: Run | undefined, owner: string): boolean {
+  return !!turn && !turn.worker && turn.sessionId !== owner
+}
+
 // tool.run is after permission checks and before the native WebFetch sends
 // the hostname to Anthropic. Only a verified Full turn can send a URL.
 export async function executionWebFetch($: EngineInterface, input: WebFetchInput, signal: AbortSignal) {
@@ -420,7 +426,7 @@ export async function executionWebFetch($: EngineInterface, input: WebFetchInput
   const idle = await backgroundRoute($, loop)
   const turn = inFlight.get(loop) ?? idle.turn
   if (turn?.mode !== 'full' && idle.mode !== 'full') return
-  if (signal.aborted || turn?.retired) return { deny: 'Request cancelled.' }
+  if (signal.aborted || turn?.retired || fromAnotherChat(turn, idle.owner)) return { deny: 'Request cancelled.' }
   if (turn?.mode !== 'full' || !turn.connection || !turn.model || turn.failure || workerRouteChanged(turn) ||
       !turn.modelInfo || turn.modelInfo instanceof Error) return { deny: UNKNOWN_ROUTE }
   return webFetch($, input, signal, turn.connection, turn.modelInfo)
@@ -444,7 +450,8 @@ async function sendBackground(
     // A first-stage check can have just 64 tokens for the verdict.
     const effort = body.thinking?.type === 'disabled' ? 'least' : undefined
     const { url, init } = await prepareRequest($, { ...body, thread: undefined }, model, effort, connection, turn?.modelInfo)
-    if (next.signal.aborted || turn?.retired || !turn && idle?.owner !== await $.session.id()) return { deny: 'Request cancelled.' }
+    const owner = await $.session.id()
+    if (next.signal.aborted || turn?.retired || fromAnotherChat(turn, owner) || !turn && idle?.owner !== owner) return { deny: 'Request cancelled.' }
     const response = await next({ url, init })
     return response.value && !response.value.ok ? { deny: BLOCKED } : response
   } catch { return { deny: BLOCKED } }
