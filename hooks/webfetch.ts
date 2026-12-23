@@ -4,8 +4,11 @@ import { headers, prepareRequest, type Connection } from './ollama'
 
 export type WebFetchInput = BuiltinToolInputs['WebFetch'] & { agentId?: string; offset?: number }
 
-// The fetch service receives the URL, even when the model runs locally.
-// Reject credentials, IP literals and common private names before sending it.
+// Ollama forwards the URL to Ollama Cloud, which fetches the page, even when
+// the model runs locally. Nothing is fetched from this machine or its network,
+// so a public name that resolves to a private address can't reach it.
+// Reject credentials, IP literals and common private names to keep them from
+// being sent to the service.
 function publicUrl(value: string): string | undefined {
   let url: URL
   try { url = new URL(value) } catch { return }
