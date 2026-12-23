@@ -5,9 +5,10 @@ import { getConnection, OllamaConnectionError, showModel } from './ollama'
 import { cachedModels, loadModels } from './discovery'
 import { atEndpoint, endChat, getChat, notice, preferenceOwner, prepareBranch, readView, saveChat, updateView } from './runtime'
 import { modeLabels, renderUI, renderWelcome } from './ui'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from './execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, executionWebFetch, forgetChat, recordResponse } from './execution'
 import { lookupWindow, refreshConfiguredWindow, resetWindows, saveModelWindow } from './window'
 import { connectionAddress, modelReference } from './route'
+import { syncPrivacy } from './privacy'
 import { pickerMenu } from './menu'
 import { modelOptions } from './catalog'
 
@@ -43,6 +44,9 @@ async function refresh($: EngineInterface, reason: 'session' | 'picker' | 'endpo
   if (starting) refreshedSession = owner
   try {
     const chat = await getChat($)
+    // The chat or its mode can change during that read. The setting is shared,
+    // so apply the current selection.
+    if (starting) await syncPrivacy($, (await getChat($, 'cached')).route.mode === 'full')
     const connection = await getConnection($, chat.endpoint)
     if (version !== refreshVersion || await $.session.id() !== owner) return
     await updateView($, current => {
@@ -106,6 +110,7 @@ async function persist($: EngineInterface, patch: Partial<Preferences>, owner?: 
   if (prepared?.info instanceof Error) throw prepared.info
   const saved = await saveChat($, id, patch.model ? { ...patch, enabled: true, mode: 'full' } : patch, chat)
   if (selection !== undefined && id === await $.session.id()) {
+    await syncPrivacy($, saved.route.mode === 'full')
     if (saved.route.worker !== chat.route.worker) $.ui.invalidate('tool.describe')
     const inspect = saved.route.mode === 'subagent' && !prepared && chat.settingsOpen
     void refreshConfiguredWindow($, { owner: id, chat: saved, connection, prepared, inspect }).catch(() => undefined)
@@ -254,6 +259,7 @@ export const register: Register = on => {
     if (e.isMeta || e.command || !(['composer', 'bridge', 'sdk'].includes(e.origin.kind) || e.origin.kind === 'plugin' && e.origin.asUser)) return next(e)
     const chat = await getChat($)
     const { main } = chat.route
+    await syncPrivacy($, chat.route.mode === 'full')
     // Validate new uploads before the host merges them with earlier images.
     if (main && e.attachments?.some(item => item.type === 'image')) {
       const model = await getConnection($, chat.endpoint).then(connection => showModel($, connection, main)).catch(() => undefined)
@@ -275,7 +281,14 @@ export const register: Register = on => {
   })
   on('turn.complete', async ($, e, next) => await isLaunched($) ? next(e) : executionComplete($, e, next))
   on('session.compact', async ($, e, next) => await isLaunched($) ? next(e) : executionCompact($, e, next))
+  // The host skips a failed hook unless the registration catches it. Once a
+  // request has gone out, next repeats its outcome without sending it again.
+  on('tool.run', { tool: 'WebFetch' }, async ($, e, next) => {
+    if (await isLaunched($)) return next(e)
+    return await executionWebFetch($, e, next.signal) ?? next(e)
+  }).catch((_, e, next) => next.called ? next(e) : { deny: 'Could not verify the Ollama route for WebFetch.' })
   on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
+    .catch((_, e, next) => next.called ? next(e) : { deny: 'Could not verify the Ollama route for this request.' })
 
   on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
     if (!e.props.isLive || e.props.agent || await isLaunched($)) return next(e)
@@ -295,7 +308,7 @@ export const register: Register = on => {
     const state = await getChat($, 'cached')
     const model = modelForMode(state.preferences, 'full')
     const query = state.pickerQuery
-    const { options } = modelOptions(state.models, model, !!query?.trim())
+    const options = modelOptions(state.models, model, !!query?.trim())
     return pickerMenu($, e, { key: 'model', query }, { key: 'model', label: 'Ollama · Full', value: model, options, searchable: true,
       onSelect: model => change($, { model }, state.owner),
     }, async openMenu => {

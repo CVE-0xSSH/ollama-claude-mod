@@ -1,13 +1,15 @@
 import type { EngineInterface, Hook, HttpResponse } from 'claude-code'
-import type { OllamaModel, Thinking, WorkerRoute } from '../types'
+import type { Mode, OllamaModel, Thinking, WorkerRoute } from '../types'
 import { route } from './settings'
-import { getChat, readView, updateView } from './runtime'
+import { getChat, updateView } from './runtime'
 import { getConnection, prepareRequest, OllamaConnectionError, OllamaRequestError } from './ollama'
 import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
 import { allowNativeModel, isClaudeModel } from './models'
+import { isCloudModel } from './catalog'
 import { redactResponseBody } from './diagnostics'
+import { webFetch, type WebFetchInput } from './webfetch'
 
 type Fetch = Parameters<Hook<'http.fetch'>>
 type Body = Parameters<typeof toOllamaBody>[0]
@@ -31,8 +33,10 @@ type Run = {
   worker?: boolean
   previousWorker?: WorkerRoute
   ollamaThread?: boolean
-  passthrough?: boolean
+  mode?: Mode | 'off'
   request?: 'pending' | 'accepted'
+  // The step's own messages, to tell a retry from a check made beside it.
+  sent?: Body['messages']
   requestId?: string
   routing?: 'confirmed' | 'missed'
   previousWarningTurn?: string
@@ -50,6 +54,8 @@ const compactions = new Map<string, Run>()
 const history = new Map<string, HistoryEntry>()
 let noticeRevision = 0
 const MAIN = 'main'
+const BLOCKED = 'Ollama Full mode blocks background requests to Claude.'
+const UNKNOWN_ROUTE = 'Could not confirm the Ollama settings for this chat. Check the settings and retry.'
 const OUTSIDE_STEP = 'Cannot verify this model outside an active inference step. Choose a Claude model with /model.'
 const CHOOSE_NATIVE = 'Choose a Claude model with /model for native requests.'
 const INVALID_CONNECTION = 'Could not read the Ollama connection settings. Check the address in Settings → Advanced.'
@@ -172,15 +178,13 @@ async function snapshot($: EngineInterface, stepModel: string, worker: boolean, 
   const sessionId = await $.session.id()
   const view = await getChat($, 'pin').catch(() => undefined)
   if (view?.owner !== sessionId) {
-    return { sessionId, stepModel, worker, model: '',
-      failure: 'Could not confirm the Ollama settings for this chat. Check the settings and retry.' }
+    return { sessionId, stepModel, worker, model: '', failure: UNKNOWN_ROUTE }
   }
   const { mode, main, worker: workerModel } = view.route
   const model = worker ? workerModel : main
   const effort = worker ? view.preferences.subagentEffort : view.preferences.fullEffort
   const run: Run = {
-    sessionId, stepModel, model, effort, worker,
-    passthrough: mode === 'off',
+    sessionId, stepModel, model, effort, worker, mode,
     ollamaThread: !worker && (history.get(historyKey(sessionId, MAIN))?.ollama ?? view.ollamaThread),
     previousWorker: agentId ? view.workers?.find(w => w.agentId === agentId) : undefined,
     previousConnectionIssue: view.connectionIssue,
@@ -272,6 +276,7 @@ export async function* executionStep($: EngineInterface, e: Parameters<Hook<'tur
   run.stepModel = e.model
   if (e.model === 'default' && !run.worker) run.resolvedModel = await $.session.model().catch(() => undefined)
   run.request = undefined
+  run.sent = undefined
   run.requestId = undefined
   inFlight.set(loop, run)
   try {
@@ -285,6 +290,7 @@ export async function* executionStep($: EngineInterface, e: Parameters<Hook<'tur
     if (run.request === 'accepted' && !run.failure && !next.signal?.aborted) await fail($, run, 'stream', 'The response was interrupted before it finished.')
     throw error
   } finally {
+    run.sent = undefined
     if (inFlight.get(loop) === run) inFlight.delete(loop)
     if (e.agentId && (run.failure || next.signal?.aborted)) await updateWorker($, e.agentId, e.turnId)
   }
@@ -397,6 +403,61 @@ function workerRouteChanged(run: Run): boolean {
   return !!previous && (previous.model !== run.model || previous.endpoint !== run.connection?.base)
 }
 
+// Titles can precede the first step, and suggestions can outlive the last.
+// Between steps, a tool still belongs to the turn that requested it, even
+// after a change of mode in either direction. Never use a blank UI as
+// evidence that Full is off.
+async function backgroundRoute($: EngineInterface, loop: string) {
+  const { owner, route, endpoint, workers, ollamaThread } = await getChat($)
+  const turn = loop !== MAIN ? agents.get(loop) : [...turns.values()].findLast(run => run.sessionId === owner)
+  const mode = turn?.mode ?? route.mode
+  return { mode, turn, workers, ollamaThread, owner, model: route.main, endpoint }
+}
+
+// A main step can still be running when the chat changes. Its requests look
+// like the new chat's, so neither route is safe. A worker has its own ID.
+function fromAnotherChat(turn: Run | undefined, owner: string): boolean {
+  return !!turn && !turn.worker && turn.sessionId !== owner
+}
+
+// tool.run is after permission checks and before the native WebFetch sends
+// the hostname to Anthropic. Only a verified Full turn can send a URL.
+export async function executionWebFetch($: EngineInterface, input: WebFetchInput, signal: AbortSignal) {
+  const loop = input.agentId ?? MAIN
+  const idle = await backgroundRoute($, loop)
+  const turn = inFlight.get(loop) ?? idle.turn
+  if (turn?.mode !== 'full' && idle.mode !== 'full') return
+  if (signal.aborted || turn?.retired || fromAnotherChat(turn, idle.owner)) return { deny: 'Request cancelled.' }
+  if (turn?.mode !== 'full' || !turn.connection || !turn.model || turn.failure || workerRouteChanged(turn) ||
+      !turn.modelInfo || turn.modelInfo instanceof Error) return { deny: UNKNOWN_ROUTE }
+  return webFetch($, input, signal, turn.connection, turn.modelInfo)
+    .catch(() => ({ deny: 'Ollama could not complete WebFetch.' }))
+}
+
+// Claude Code owns the prompt and interprets the answer, including auto
+// mode's verdict. Never write to turn history or fail the chat for this call.
+async function sendBackground(
+  $: EngineInterface, body: Body, next: Fetch[2],
+  turn?: Run, idle?: Awaited<ReturnType<typeof backgroundRoute>>,
+) {
+  if (!body.model || body.model === 'default') return { deny: CHOOSE_NATIVE }
+  if (!body.messages?.length || body.thread && body.thread.type !== 'create') return { deny: BLOCKED }
+  if (body.tools?.some(tool => tool.allowed_domains?.length || tool.blocked_domains?.length)) return { deny: BLOCKED }
+  if (turn && (turn.mode !== 'full' || turn.failure || workerRouteChanged(turn))) return { deny: BLOCKED }
+  try {
+    const model = turn?.model ?? idle?.model
+    const connection = turn ? turn.connection : idle && await getConnection($, idle.endpoint)
+    if (!model || !connection || turn?.modelInfo instanceof Error) return { deny: BLOCKED }
+    // A first-stage check can have just 64 tokens for the verdict.
+    const effort = body.thinking?.type === 'disabled' ? 'least' : undefined
+    const { url, init } = await prepareRequest($, { ...body, thread: undefined }, model, effort, connection, turn?.modelInfo)
+    const owner = await $.session.id()
+    if (next.signal.aborted || turn?.retired || fromAnotherChat(turn, owner) || !turn && idle?.owner !== owner) return { deny: 'Request cancelled.' }
+    const response = await next({ url, init })
+    return response.value && !response.value.ok ? { deny: BLOCKED } : response
+  } catch { return { deny: BLOCKED } }
+}
+
 // A thrown hook can let the host continue with the original request.
 // Check the fields used to classify requests before touching either route.
 function messageBody(raw: string, passthrough = false): Body | undefined {
@@ -418,8 +479,10 @@ function messageBody(raw: string, passthrough = false): Body | undefined {
 }
 
 export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetch[2]) {
-  if (next.origin.plugin !== 'engine' || !/\/v1\/messages(?:\?|$)/.test(e.url) || typeof e.init?.body !== 'string') return next(e)
-  const headers = Object.fromEntries(Object.entries(e.init.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]))
+  if (next.origin.plugin !== 'engine') return next(e)
+  const path = /\/v1\/messages(?:\/(.*))?$/.exec(new URL(e.url).pathname)
+  if (!path) return next(e)
+  const headers = Object.fromEntries(Object.entries(e.init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]))
   const agent = headers['x-claude-code-agent-id']
   const loop = agent || (headers['x-claude-code-agent-type'] ? forkedLoop() : MAIN)
   // A custom provider can omit the compaction header. Match the active
@@ -433,11 +496,21 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   if (ambiguous && [...compactions.values()].some(r => r.model || r.failure)) {
     return { deny: 'Cannot match this compaction to one conversation. Retry when the other compaction finishes.' }
   }
-  const idle = !run ? await readView($).catch(() => undefined) : undefined
-  const passthrough = run ? run.passthrough && !run.previousWorker && !run.ollamaThread
-    : idle?.preferences.enabled === false && !idle.ollamaThread && !idle.workers?.length && !!loop
+  const idle = !run ? await backgroundRoute($, loop).catch(() => undefined) : undefined
+  const mode = run?.mode ?? idle?.mode
+  if (!mode) return { deny: UNKNOWN_ROUTE }
+  const foreign = !!run && !compacting && fromAnotherChat(run, await $.session.id())
+  // Token counts and opaque bodies can also carry the entire conversation.
+  if (path[1] || typeof e.init?.body !== 'string') return mode === 'full' || foreign ? { deny: BLOCKED } : next(e)
+  // Auto mode's check for a subagent carries no ID. Unless a Full main turn is
+  // running, it can belong to any Full subagent that hasn't finished.
+  const owner = run?.sessionId ?? idle?.owner
+  const workers = loop === MAIN && !compacting && (mode !== 'full' || !run && !idle?.turn)
+    ? [...agents.values()].filter(one => one.mode === 'full' && one.sessionId === owner) : []
+  const passthrough = mode === 'off' && (run ? !run.previousWorker && !run.ollamaThread
+    : !idle?.ollamaThread && !idle?.workers?.length && !!loop)
   // The wire model can differ from the step, especially during compaction.
-  const body = messageBody(e.init.body, passthrough)
+  const body = (foreign || workers.length) && messageBody(e.init.body) || messageBody(e.init.body, passthrough)
   if (!body) {
     if (run?.failure) return { deny: run.failure }
     return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : { deny: CHOOSE_NATIVE }
@@ -446,6 +519,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   async function nativeRequest(request: Body, rewrite = false): ReturnType<Fetch[2]> {
     const { model } = request
     if (!model || model === 'default') return { deny: CHOOSE_NATIVE }
+    if (mode === 'full') return { deny: BLOCKED }
     if (!await allowNativeModel($, e.url, model).catch(() => false)) {
       return { deny: !run ? OUTSIDE_STEP : compacting ? 'Ollama routing is off. ' + CHOOSE_NATIVE : CHOOSE_NATIVE }
     }
@@ -471,38 +545,52 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const search = !compacting && !body.thread && tools.length === 1 && tool?.name === 'web_search' &&
     tool.type?.startsWith('web_search_') && tool.input_schema === undefined
   if (search && !run) {
-    if (loop === MAIN) {
-      const sessionId = idle?.owner ?? await $.session.id().catch(() => undefined)
-      if (!sessionId) return { deny: 'Cannot verify the chat for this web search.' }
-      const turnId = history.get(historyKey(sessionId, MAIN))?.turnId
-      if (turnId) run = turns.get(turnId)
-    } else run = agents.get(loop)
+    run = idle?.turn
     if (run?.retired || next.signal.aborted) return { deny: 'Request cancelled.' }
   }
+
+  const beta = headers['anthropic-beta'] ?? ''
+  const kind = headers['x-claude-1p-request-class']
+  const serverOnly = !body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined)
+  const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
+    headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' || serverOnly
+  const bare = !compacting && !tools.length && !body.thread
+  if (foreign && (side || bare)) return { deny: 'Request cancelled.' }
+  if (workers.length && bare && !body.stream && body.messages) {
+    // Never guess between servers, or send a local model's work to the cloud.
+    if (new Set(workers.map(one => one.connection?.base)).size > 1) return { deny: BLOCKED }
+    return sendBackground($, body, next, workers.findLast(one => !isCloudModel(one.model)) ?? workers.at(-1))
+  }
+
   // Even in Off, a later switch to Full needs the main thread's system
   // prompt and tools. Keep side requests and workers out of that template.
   if (!search && passthrough && (!run || run.worker || compacting || !body.thread)) return nativeRequest(body, changed)
 
-  const beta = headers['anthropic-beta'] ?? ''
-  const kind = headers['x-claude-1p-request-class']
-  const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
-    headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' ||
-    (!body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined))
-  if (!tagged && side && !search) return nativeRequest(body, changed)
-
-  if (!run) {
+  if (!run && !idle?.turn) {
     if (agent && (!idle || idle.workers?.some(w => w.agentId === agent))) {
       return { deny: 'Cannot verify the subagent’s Ollama settings after a reload. Rerun this subagent.' }
     }
     if (!loop && [...inFlight.values()].some(r => r.forked && (r.model || r.failure))) {
       return { deny: 'Cannot match this request to one subagent. Rerun the affected subagents separately.' }
     }
-    return nativeRequest(body, changed)
+  }
+  // Titles, suggestions and the client classifier can all arrive outside a
+  // model step with no identifying headers, even on the main chat's model.
+  if (!run || (!tagged && side && !search)) {
+    if (mode !== 'full') return nativeRequest(body, changed)
+    const turn = run ?? idle?.turn
+    if (tagged || search || serverOnly || (!turn && loop !== MAIN)) return { deny: BLOCKED }
+    return sendBackground($, body, next, turn, idle)
   }
 
   // WebFetch can ask a different model a bare question inside a step.
   // The billing header is optional and says nothing about request ownership.
-  if (!compacting && !tools.length && !body.thread) {
+  if (bare) {
+    // Auto mode checks a tool as soon as its call arrives, while the rest of
+    // the reply streams. A background agent's check can also land here.
+    if (mode === 'full' && run.request && !body.stream && JSON.stringify(body.messages) !== JSON.stringify(run.sent)) {
+      return sendBackground($, body, next, run)
+    }
     const expected = run.stepModel === 'default' && body.model !== 'default' ? run.resolvedModel || run.stepModel : run.stepModel
     if (!matchesStepModel(body.model, expected)) return nativeRequest(body, changed)
   }
@@ -520,7 +608,10 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     return run.model ? fail($, run, 'routing', 'The conversation request did not match the active Claude Code step.') : nativeRequest(body, changed)
   }
 
-  if (run.model && !compacting) run.request = 'pending'
+  if (run.model && !compacting) {
+    run.request = 'pending'
+    run.sent = body.messages
+  }
   // Claude can continue its own thread with just a message delta. Only an
   // Ollama reply leaves it with a previous_message_id it cannot resolve.
   const restart = !run.model && run.ollamaThread && !compacting && body.thread?.type === 'continue'

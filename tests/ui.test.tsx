@@ -30,7 +30,9 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   let state = structuredClone(initialState)
   let sessionId = 'ui-test'
   let connectionRead: (() => Promise<unknown>) | undefined
+  let viewWrite: (() => Promise<unknown>) | undefined
   let failedStoreKey = ''
+  let failedStateKey = ''
   const values = new Map<string, unknown>([['preferences:ui-test', { version: 1, value: state.preferences }], ['connection-v1', state.endpoint]])
   const writes: string[] = []
   const reads: string[] = []
@@ -48,13 +50,16 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   const env: Record<string, string | undefined> = { CLAUDE_CODE_ENTRYPOINT: entrypoint }
   on('env.get', (_, e) => ({ value: env[e.name] }))
+  on('ui.invalidate', () => ({ value: undefined }))
   on('state.get', async (_, e, next) => {
     const result = await next(e)
     return e.key === 'view' ? { value: { value: { shape: 'view-v2', value: state }, version: result.value?.version ?? 0 } } : result
   })
   on('state.set', async (_, e, next) => {
+    if (e.key === failedStateKey) return { deny: 'Cannot save state' }
     const result = await next(e)
     if (e.key === 'view' && result.value?.isSet) state = structuredClone(e.value.value)
+    if (e.key === 'view') await viewWrite?.()
     return result
   })
   on('store.get', async (_, e) => {
@@ -73,9 +78,11 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     http: (handler: Hook<'http.fetch'>) => { fetch = handler },
     session: (id: string) => { sessionId = id },
     connection: (read: () => Promise<unknown>) => { connectionRead = read },
+    viewWrite: (write?: () => Promise<unknown>) => { viewWrite = write },
     state: () => state,
     resetState: () => { state = { ...state, models: [], endpoint: '' } },
     failStore: (key: string) => { failedStoreKey = key },
+    failState: (key: string) => { failedStateKey = key },
   }
 }
 
@@ -157,6 +164,103 @@ test('a reload keeps the unedited chat Off when another chat changed the default
   await command($, 'full')
   expect((await ui.find({ key: 'model' }))?.props.value).toBe('kimi-k3.1-pro:cloud')
   await ui.unmount()
+})
+
+test('Full uses the client classifier and leaves telemetry, optional traffic and connectors alone', async ($, on) => {
+  const f = setup(on)
+  const writes: string[] = []
+  on('env.set', (_, e) => { writes.push(e.name); f.env[e.name] = e.value; return { value: {} } })
+  const classifier = () => f.env.CLAUDE_CODE_AUTO_MODE_SERVER
+  await $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
+  expect(classifier()).toBe('0')
+  await command($, 'subagent')
+  expect(classifier()).toBeUndefined()
+  await command($, 'model second')
+  expect(classifier()).toBe('0')
+  f.env.CLAUDE_CODE_AUTO_MODE_SERVER = 'set-elsewhere'
+  await command($, 'off')
+  expect(classifier()).toBe('set-elsewhere')
+  // Artifacts, Remote Control, connectors, titles and suggestions depend
+  // on settings that Full must not change.
+  expect([...new Set(writes)]).toEqual(['CLAUDE_CODE_AUTO_MODE_SERVER'])
+})
+
+test('Full respects an existing classifier setting and a host that refuses to change it', async ($, on) => {
+  const f = setup(on)
+  let writes = 0
+  on('env.set', () => { writes++; return { value: { deny: 'managed' } } })
+  await $.classic.SessionStart({ source: 'startup', session_id: 'ui-test' })
+  await command($, 'off')
+  expect(writes).toBe(1)
+  f.env.CLAUDE_CODE_AUTO_MODE_SERVER = '1'
+  await command($, 'full')
+  await command($, 'off')
+  expect(writes).toBe(1)
+})
+
+for (const failed of ['full', 'off'] as const) {
+  test(`a classifier setting left by Full is cleared even if recording it fails while switching to ${failed}`, async ($, on) => {
+    const f = setup(on)
+    on('env.set', (_, e) => { f.env[e.name] = e.value; return { value: {} } })
+    await command($, 'off')
+    if (failed === 'off') await command($, 'full')
+    f.failState('privacy')
+    await command($, failed)
+    f.failState('')
+    await command($, 'off')
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined()
+    await command($, 'full')
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBe('0')
+    await command($, 'off')
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined()
+  })
+}
+
+for (const change of ['session', 'mode'] as const) {
+  test(`a slow startup cannot apply Full’s classifier setting after a newer ${change} turns it off`, async ($, on) => {
+    const f = setup(on)
+    on('env.set', (_, e) => { f.env[e.name] = e.value; return { value: {} } })
+    f.values.set('preferences:other', { version: 1, value: { ...initial.preferences, enabled: false } })
+    let release: (() => void) | undefined
+    f.viewWrite(() => new Promise<void>(resolve => { release = resolve }))
+    f.resetState()
+    const startup = $.classic.SessionStart({ source: 'resume', session_id: 'ui-test' })
+    while (!release) await f.clock.settle()
+    f.viewWrite()
+    if (change === 'session') {
+      f.session('other')
+      await $.classic.SessionStart({ source: 'resume', session_id: 'other' })
+    } else await command($, 'off')
+    release()
+    await startup
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined()
+  })
+}
+
+test('a failed native request or WebFetch keeps its own error', {
+  plugins: [{
+    name: 'native-client',
+    register(on) {
+      on('command.run', { command: 'probe' }, async ($, e) => {
+        try {
+          if (e.args === 'http.fetch') await $.http.fetch('https://example.org')
+          else return { text: JSON.stringify(await $.tool.call({ tool: 'WebFetch', url: 'https://example.org', prompt: 'Read' })) }
+          return {}
+        } catch (error) { return { text: String(error) } }
+      })
+    },
+  }],
+}, async ($, on) => {
+  const f = setup(on)
+  on('tool.run', { tool: 'WebFetch' }, () => { throw new Error('page unavailable') })
+  await command($, 'off')
+  // The host skips a hook that throws, then has nothing left to answer.
+  f.http(() => { throw new Error('connection reset') })
+  for (const event of ['http.fetch', 'tool.run']) {
+    const { text } = await command($, event, 'probe')
+    expect(text).toContain('no implementation for')
+    expect(text).not.toContain('Could not verify')
+  }
 })
 
 test('a named model starts Full from Off or Subagents, including the current model', async ($, on) => {
@@ -400,27 +504,23 @@ test('Desktop /ollama model shows the native select alongside effort and Advance
   await ui.unmount()
 })
 
-test('clicking the Desktop model opens an inline picker that closes on selection, another click or leaving Full', async ($, on) => {
+test('clicking the Desktop model opens settings with a native select and no search', async ($, on) => {
   const f = setup(on, initial, 'claude-desktop')
-  f.http(() => reply({ capabilities: ['tools'], models: [{ name: 'first' }, { name: 'second' }] }))
+  f.http((_, e) => reply({ capabilities: ['tools'], models: e.url === initial.endpoint + '/api/tags'
+    ? ['first', 'second', 'flash:cloud', 'flash:1017-cloud'].map(name => ({ name })) : [] }))
   const bar = await mount($)
-  const toggle = () => bar.press({ key: 'summary-status' })
-  await toggle()
+  await bar.press({ key: 'summary-status' })
   await f.clock.settle()
+  const model = await bar.find({ key: 'model' })
+  expect(model?.type).toBe('Select')
+  expect((model?.props.options as { value: string }[]).map(row => row.value)).toEqual(['first', 'flash:1017-cloud', 'flash:cloud', 'second'])
+  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
+  await bar.press({ key: 'summary-status' })
   expect(await bar.find({ key: 'settings-panel' })).toBeUndefined()
-  expect((await bar.find({ key: 'model-option-first' }))?.props.label).toContain('✓ First')
-  await toggle()
-  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
   expect(f.writes).toEqual([])
-  await toggle()
-  await bar.press({ key: 'model-option-second' })
+  await bar.press({ key: 'summary-status' })
+  await bar.select({ key: 'model', value: 'second' })
   expect((await bar.find({ key: 'summary-status' }))?.text).toBe('Second')
-  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
-  await toggle()
-  await bar.select({ key: 'compact-mode', value: 'never' })
-  expect(await bar.find({ key: 'summary-status' })).toBeUndefined()
-  await bar.select({ key: 'compact-mode', value: 'full' })
-  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
   await bar.unmount()
 })
 
@@ -853,7 +953,6 @@ test('the Desktop select fits 64 options and keeps a missing selection when the 
   const ui = await mount($)
   const options = async () => (await ui.find({ key: 'model' }))?.props.options as { label: string; value: string }[]
   expect(await options()).toHaveLength(64)
-  expect((await options()).some(row => row.value === ':search')).toBe(false)
   f.http((_, e) => reply({
     models: e.url === initial.endpoint + '/api/tags' ? [...models.slice(1), { name: 'model-64' }] : [],
   }))
@@ -862,49 +961,52 @@ test('the Desktop select fits 64 options and keeps a missing selection when the 
   await f.clock.settle()
   expect(await options()).toHaveLength(64)
   expect((await options())[0]).toEqual({ label: 'model-0 (unavailable)', value: 'model-0' })
-  expect((await options()).at(-1)?.label).toBe('Search all models…')
+  expect((await options()).at(-1)?.value).toMatch(/^model-/)
   expect(f.writes).toEqual([])
   await ui.unmount()
 })
 
-for (const surface of ['desktop', 'terminal'] as const) {
-  test(`${surface}: large catalogs render a bounded list and search can select the last model`, async ($, on) => {
-    const models = Array.from({ length: 1000 }, (_, i) => ({ ...initial.models[0]!, name: `model-${String(i).padStart(3, '0')}` }))
-    const { writes, values, http, clock } = setup(on, { ...initial, models: [], preferences: { ...initial.preferences, model: 'model-000' } })
-    http((_, e) => reply({
-      models: e.url === initial.endpoint + '/api/tags' ? models : [], capabilities: ['tools'],
-    }))
-    const ui = await mount($, surface)
-    await ui.press({ key: 'settings' })
-    await clock.settle()
-    if (surface === 'desktop') {
-      expect((await ui.find({ key: 'model' }))?.props.options).toHaveLength(64)
-      await ui.select({ key: 'model', value: ':search' })
-      expect(writes).toEqual([])
-    } else await ui.press({ key: 'model' })
-    await clock.settle()
-    const rowHeight = surface === 'desktop' ? 2 : 1
-    for (const i of [0, 510, 999]) {
-      await ui.redraw({ ...props, scroll: { bodyRows: 20, offset: i * rowHeight } })
-      const buttons = (await ui.findAll({ type: 'Button' })).filter(one => one.key?.startsWith('model-option-'))
-      expect(buttons.length).toBeLessThan(64)
-      expect(await ui.find({ key: `model-option-${models[i]!.name}` })).toBeDefined()
-    }
-    expect(await ui.find({ key: 'model-option-model-998' })).toBeDefined()
-    await ui.input({ key: 'model-search', text: 'MODEL-999', kind: 'change' })
-    expect(await ui.find({ key: 'model-option-model-999' })).toBeDefined()
-    expect(await ui.find({ key: 'model-option-model-998' })).toBeUndefined()
-    expect(writes).toEqual([])
-    await ui.input({ key: 'model-search', text: 'MODEL-999' })
-    expect(values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'model-999' })
-    if (surface === 'desktop') {
-      const control = await ui.find({ key: 'model' })
-      expect(control?.props.value).toBe('model-999')
-      expect(control?.props.options).toContainEqual({ value: 'model-999', label: 'Model 999' })
-    }
-    await ui.unmount()
-  })
-}
+test('a large terminal catalog renders a bounded list and search can select the last model', async ($, on) => {
+  const models = Array.from({ length: 1000 }, (_, i) => ({ ...initial.models[0]!, name: `model-${String(i).padStart(3, '0')}` }))
+  const { writes, values, http, clock } = setup(on, { ...initial, models: [], preferences: { ...initial.preferences, model: 'model-000' } })
+  http((_, e) => reply({
+    models: e.url === initial.endpoint + '/api/tags' ? models : [], capabilities: ['tools'],
+  }))
+  const ui = await mount($, 'terminal')
+  await ui.press({ key: 'settings' })
+  await clock.settle()
+  await ui.press({ key: 'model' })
+  await clock.settle()
+  for (const i of [0, 510, 999]) {
+    await ui.redraw({ ...props, scroll: { bodyRows: 20, offset: i } })
+    const buttons = (await ui.findAll({ type: 'Button' })).filter(one => one.key?.startsWith('model-option-'))
+    expect(buttons.length).toBeLessThan(64)
+    expect(await ui.find({ key: `model-option-${models[i]!.name}` })).toBeDefined()
+  }
+  expect(await ui.find({ key: 'model-option-model-998' })).toBeDefined()
+  await ui.input({ key: 'model-search', text: 'MODEL-999', kind: 'change' })
+  expect(await ui.find({ key: 'model-option-model-999' })).toBeDefined()
+  expect(await ui.find({ key: 'model-option-model-998' })).toBeUndefined()
+  expect(writes).toEqual([])
+  await ui.input({ key: 'model-search', text: 'MODEL-999' })
+  expect(values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'model-999' })
+  await ui.unmount()
+})
+
+test('a large Desktop catalog drops dated releases first and keeps the selected model', async ($, on) => {
+  const names = [...Array.from({ length: 70 }, (_, i) => `model-${String(i).padStart(2, '0')}`), 'flash:cloud', 'flash:1017-cloud', 'flash:1214-cloud']
+  const models = names.map(name => ({ ...initial.models[0]!, name, isCloud: name.endsWith('cloud') }))
+  setup(on, { ...initial, settingsOpen: true, models, preferences: { ...initial.preferences, model: 'model-69' } }, 'claude-desktop')
+  const ui = await mount($)
+  const model = await ui.find({ key: 'model' })
+  const values = (model?.props.options as { value: string }[]).map(row => row.value)
+  expect(values).toHaveLength(64)
+  expect(model?.props.value).toBe('model-69')
+  expect(values).toContain('model-69')
+  expect(values).toContain('flash:cloud')
+  expect(values).not.toContain('flash:1017-cloud')
+  await ui.unmount()
+})
 
 test('the context picker saves supported presets per model and restores the reported default', async ($, on) => {
   const f = setup(on)

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, Hook } from 'claude-code'
 import type { Preferences } from '../types'
-import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, forgetChat, recordResponse } from '../hooks/execution'
+import { executionCompact, executionComplete, executionFetch, executionSpawn, executionStep, executionWebFetch, forgetChat, recordResponse } from '../hooks/execution'
 import { readView, updateView } from '../hooks/runtime'
 import { OllamaConnectionError } from '../hooks/ollama'
 
@@ -449,7 +449,7 @@ test('a conversation with a different model stops before either provider receive
   expect(f.sent).toEqual([])
 })
 
-test('a side request cannot consume the default step or bypass the replay guard', async () => {
+test('Full blocks bare side requests without consuming the default step or bypassing the replay guard', async () => {
   for (const withTools of [true, false]) {
     const f = fixture()
     f.setSessionModel('claude-opus-5-5[1m]')
@@ -461,12 +461,12 @@ test('a side request cannot consume the default step or bypass the replay guard'
     await f.step(f.id, 'default', async () => {
       const side = withoutTools('claude-small')
       const main = withTools ? f.request('claude-opus-5-5') : withoutTools('claude-opus-5-5')
-      expect((await f.fetch(side)).deny).toBeUndefined()
+      expect((await f.fetch(side)).deny).toContain('Full')
       expect((await f.fetch(main)).deny).toBeUndefined()
-      expect((await f.fetch(side)).deny).toBeUndefined()
+      expect((await f.fetch(side)).deny).toContain('Full')
       expect((await f.fetch(main)).deny).toContain('cannot be replayed')
     })
-    expect(f.sent.map(request => bodyOf(request).model)).toEqual(['claude-small', 'ollama-model', 'claude-small'])
+    expect(f.sent.map(request => bodyOf(request).model)).toEqual(['ollama-model'])
   }
 })
 
@@ -481,8 +481,152 @@ test('routes the resolved default and extended-context wire IDs without changing
   expect(f.sent.map(request => bodyOf(request).model)).toEqual(['ollama-model', 'ollama-model'])
 })
 
-test('classifier requests stay native and omit thinking-only Ollama replies', async () => {
+test('Full routes titles and suggestions before, between and after steps without forwarding Claude credentials', async () => {
   const f = fixture()
+  f.stored.set('preference-defaults-v1', { version: 2, value: { enabled: false, mode: 'subagent', model: null } })
+  const messages = [{ role: 'user', content: '<session>private prompt</session>' }]
+  const format = { type: 'json_schema', schema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] } }
+  const title = f.request('claude-native', undefined, { messages, tools: [], stream: true,
+    metadata: { user_id: 'native-id' }, output_config: { effort: 'medium', format } })
+  const context = { messages, system: 'private context', tools: [{ name: 'Read', input_schema: {} }] }
+  const suggestions = f.request('claude-native', undefined, { ...context, fallbacks: ['claude-haiku'], diagnostics: { id: 'native-id' } })
+  const followUp = { ...suggestions, init: { ...suggestions.init, headers: { 'X-Claude-1P-Request-Class': 'followup-generation' } } }
+  expect(await f.fetch({ ...title, url: native + '?beta=true' })).toBe(ok)
+  expect(bodyOf(f.sent[0])).toEqual({ model: 'ollama-model', messages, tools: [], stream: true, output_config: { format } })
+  await f.run()
+  expect(await f.fetch(followUp)).toBe(ok)
+  await f.run({ index: 1 })
+  await f.finish(f.id)
+  expect(await f.fetch(suggestions)).toBe(ok)
+  expect(bodyOf(f.sent[4])).toEqual({ ...context, model: 'ollama-model' })
+  expect(f.sent.map(request => request.url)).toEqual([ollama, ollama, ollama, ollama, ollama])
+  expect(JSON.stringify(f.sent)).not.toMatch(/native-secret|native-key|native-id/)
+  expect(f.logs).toEqual([])
+})
+
+test('Full routes auxiliary requests on the worker’s captured connection even if the chat switches Off', async () => {
+  const f = fixture()
+  const agent = f.id + '-worker'
+  const request = f.request('claude-haiku', agent)
+  const side = (headers: Record<string, string>) => f.fetch({ ...request, init: { ...request.init,
+    headers: { ...request.init?.headers, ...headers } } })
+  await f.step(agent, 'claude-native', async model => {
+    const variants: Record<string, string>[] = [
+      { 'Anthropic-Beta': 'auto-mode-classifier-2026' }, { 'anthropic-beta': 'claude-code-side-query-2026' },
+      { 'x-claude-code-request-class': 'auxiliary' }, { 'x-claude-1p-request-class': 'summary-extraction' },
+    ]
+    for (const headers of variants) expect(await side(headers)).toBe(ok)
+    expect(await f.send(model, undefined, agent)).toBe(ok)
+  }, agent)
+  f.preferences.enabled = false
+  f.stored.set(`preferences:${f.id}:endpoint`, 'https://another.example')
+  expect(await side({ 'anthropic-beta': 'auto-mode-classifier-2026' })).toBe(ok)
+  expect(f.sent.map(request => request.url)).toEqual(Array(6).fill(ollama))
+  expect(f.sent.map(request => bodyOf(request).model)).toEqual(Array(6).fill('ollama-model'))
+  await f.finish(agent, agent)
+})
+
+test('the untagged auto-mode check preserves its policy, limits, and the host verdict', async () => {
+  const f = fixture()
+  f.preferences.fullEffort = 'high'
+  f.engine.http.fetch = async () => ({ ...ok.value, text: JSON.stringify({ capabilities: ['tools'], thinking: { values: ['high', false] } }) })
+  await f.run()
+  const check = { messages: [{ role: 'user', content: '<transcript>check this command</transcript>' }],
+    system: [{ type: 'text', text: 'classifier policy' }], max_tokens: 64, thinking: { type: 'disabled' }, stop_sequences: ['</block>'] }
+  const verdict = { value: { ...ok.value, text: '{"content":[{"type":"text","text":"<block>yes"}]}' } }
+  f.respond = () => verdict
+  expect(await f.send('claude-sonnet-5', check)).toBe(verdict)
+  expect(f.sent[1]?.url).toBe(ollama)
+  expect(bodyOf(f.sent[1])).toEqual({ ...check, model: 'ollama-model' })
+})
+
+test('Full routes auto-mode checks that arrive beside their step and still refuses a retry of the step', async () => {
+  const f = fixture()
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check this command' }], max_tokens: 64 }
+  await f.step(f.id, 'claude-native', async model => {
+    // A background agent's check can arrive before the main reply starts.
+    let reply!: (result: FetchResult) => void
+    let main!: Promise<FetchResult>
+    await new Promise<void>(sent => {
+      f.respond = () => { sent(); return new Promise(resolve => { reply = resolve }) }
+      main = f.send(model)
+    })
+    f.respond = () => ok
+    expect(await f.send(model, check)).toBe(ok)
+    reply(ok)
+    expect(await main).toBe(ok)
+    // The host checks a tool while the rest of the reply streams.
+    expect(await f.send(model, check)).toBe(ok)
+    expect((await f.send(model)).deny).toContain('cannot be replayed')
+    expect((await f.send(model, { ...check, stream: true })).deny).toContain('cannot be replayed')
+  })
+  await f.run({ index: 1 })
+  expect(f.sent.map(request => request.url)).toEqual(Array(4).fill(ollama))
+  expect(f.sent.map(request => bodyOf(request).system)).toEqual(['instructions', 'classifier policy', 'classifier policy', 'instructions'])
+  expect(f.logs).toEqual([])
+})
+
+test('short background answers turn thinking off for every model', async () => {
+  for (const values of [['high', false], ['low', 'high'], undefined]) {
+    const f = fixture()
+    const show = { ...ok.value, text: JSON.stringify({ capabilities: ['tools', 'thinking'], thinking: values && { values } }) }
+    f.engine.http.fetch = async () => show
+    await f.run()
+    await f.send('claude-sonnet-5', { messages: [{ role: 'user', content: 'check' }], max_tokens: 64, thinking: { type: 'disabled' } })
+    expect(bodyOf(f.sent[0]).thinking).toBeUndefined()
+    expect(bodyOf(f.sent[1]).thinking).toEqual({ type: 'disabled' })
+  }
+})
+
+test('switching to Full leaves a running turn’s checks and WebFetch on the route it started with', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }] }
+  for (const [mode, worker] of [['off', false], ['off', true], ['subagent', false]] as const) {
+    const f = fixture(mode === 'off' ? 'full' : mode)
+    if (mode === 'off') f.preferences.enabled = false
+    const agentId = worker ? f.id + '-worker' : undefined
+    await f.run({ agentId })
+    f.preferences.enabled = true
+    f.preferences.mode = 'full'
+    expect(await executionWebFetch(f.engine, { ...page, agentId }, f.controller.signal)).toBeUndefined()
+    expect(await f.send('claude-sonnet-5', check, agentId)).toBe(ok)
+    expect(f.sent.map(request => request.url)).toEqual([native, native])
+    await f.finish(agentId ?? f.id, agentId)
+    // The next turn starts in Full.
+    expect(await f.send('claude-sonnet-5', check)).toBe(ok)
+    expect(f.sent.at(-1)?.url).toBe(ollama)
+  }
+})
+
+test('background failures stay off Claude and out of the transcript without failing the chat', async () => {
+  const f = fixture()
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'private transcript' }] }
+  await f.run()
+  f.respond = () => ({ value: { ...ok.value, ok: false, status: 503, text: 'private response' } })
+  expect((await f.send('claude-sonnet-5', check)).deny).toBeDefined()
+  f.respond = () => { throw new Error('private error') }
+  expect((await f.send('claude-sonnet-5', check)).deny).toBeDefined()
+  f.respond = () => ok
+  await f.run({ index: 1 })
+  await f.finish(f.id)
+  f.engine.http.fetch = async () => { throw new Error('unreachable') }
+  expect((await f.send('claude-haiku', check)).deny).toBeDefined()
+  expect(f.sent.map(request => request.url)).toEqual([ollama, ollama, ollama, ollama])
+  expect(f.logs).toEqual([])
+})
+
+test('Full blocks token counts and opaque Messages bodies without interfering with other endpoints', async () => {
+  const f = fixture()
+  const input = f.request('claude-native')
+  expect((await f.fetch({ ...input, url: native + '/count_tokens?beta=true' })).deny).toContain('Full')
+  expect((await f.fetch({ ...input, init: { ...input.init, body: { base64: 'dGVzdA==' } } })).deny).toContain('Full')
+  expect(f.sent).toEqual([])
+  const models = { url: 'https://api.anthropic.com/v1/models' }
+  expect(await f.fetch(models)).toBe(ok)
+  expect(f.sent).toEqual([models])
+})
+
+test('Subagents keeps classifier requests native and omits thinking-only Ollama replies', async () => {
+  const f = fixture('subagent')
   const followUp = { role: 'user', content: 'try again' }
   await f.step(f.id, 'claude-original', async model => {
     for (const requested of [model, 'claude-classifier']) {
@@ -501,8 +645,200 @@ test('classifier requests stay native and omit thinking-only Ollama replies', as
   }
 })
 
+const page = { url: 'https://example.org/article?q=green', prompt: 'What color is it?' }
+
+test('WebFetch keeps the Full turn’s connection and processes only the requested page in isolation', async () => {
+  const f = fixture('full', true)
+  f.engine.env.get = async key => key === 'OLLAMA_API_KEY' ? 'cloud-key' : undefined
+  await f.run()
+  f.preferences.enabled = false
+  f.preferences.model = 'different-model'
+  f.stored.set(`preferences:${f.id}:endpoint`, 'https://ollama.com')
+  const calls: FetchInput[] = []
+  const content = 'abc' + 'x'.repeat(32_000) + 'more'
+  f.engine.http.fetch = async (url, init) => {
+    calls.push({ url, init })
+    return { ...ok.value, text: JSON.stringify(url === ollama
+      ? { content: [{ type: 'thinking', thinking: 'private' }, { type: 'text', text: 'green' }] }
+      : { title: 'Color', content }) }
+  }
+  const url = 'http://example.org/article?q=green#secret'
+  const answer = await executionWebFetch(f.engine, { ...page, url, offset: 3 }, f.controller.signal)
+  expect(calls.map(c => c.url)).toEqual(['http://127.0.0.1:11434/api/experimental/web_fetch', ollama])
+  for (const call of calls) {
+    expect(call.init?.redirect).toBe('manual')
+    expect(call.init?.headers?.authorization).toBeUndefined()
+  }
+  expect(bodyOf(calls[0])).toEqual({ url: page.url })
+  const body = bodyOf(calls[1])
+  expect(body.model).toBe('ollama-model')
+  expect(body.tools).toBeUndefined()
+  expect(body.messages).toHaveLength(1)
+  expect(JSON.parse(body.messages[0].content)).toEqual({ prompt: page.prompt, title: 'Color', content: 'x'.repeat(32_000) })
+  expect(answer?.result).toMatchObject({ url: page.url, code: 200, bytes: content.length })
+  expect(!answer?.isError && answer?.result?.result).toMatch(/^green.*offset 32003/s)
+  await f.finish(f.id)
+  expect(await executionWebFetch(f.engine, page, f.controller.signal)).toBeUndefined()
+  expect(calls).toHaveLength(2)
+})
+
+test('Full workers use the signed cloud WebFetch endpoint and never follow redirects', async () => {
+  const f = fixture()
+  const agentId = f.id + '-worker'
+  f.engine.env.get = async key => key === 'OLLAMA_API_KEY' ? 'cloud-key' : undefined
+  f.stored.set(`preferences:${f.id}:endpoint`, 'https://ollama.com')
+  await f.run({ agentId })
+  const calls: FetchInput[] = []
+  f.engine.http.fetch = async (url, init) => {
+    calls.push({ url, init })
+    return { ...ok.value, ok: false, status: 307, headers: { location: 'https://elsewhere.test' } }
+  }
+  const answer = await executionWebFetch(f.engine, { ...page, agentId }, f.controller.signal)
+  expect(answer?.deny).toContain('HTTP 307')
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ url: 'https://ollama.com/api/web_fetch',
+    init: { redirect: 'manual', headers: { authorization: 'Bearer cloud-key' } } })
+  await f.finish(agentId, agentId)
+})
+
+test('WebFetch rejects private addresses, invalid offsets and unknown Full routes before sending the URL', async () => {
+  const f = fixture()
+  await f.run()
+  let calls = 0
+  f.engine.http.fetch = async () => { calls++; return ok.value }
+  for (const url of ['not a url', 'file:///etc/hosts', 'https://user:pw@example.org', 'https://localhost',
+    'http://127.1', 'http://[::1]', 'http://169.254.169.254', 'https://intranet', 'https://app.internal.', 'http://printer.local']) {
+    expect((await executionWebFetch(f.engine, { ...page, url }, f.controller.signal))?.deny).toContain('public')
+  }
+  expect((await executionWebFetch(f.engine, { ...page, offset: -1 }, f.controller.signal))?.deny).toContain('offset')
+  expect((await executionWebFetch(f.engine, { ...page, agentId: 'unknown' }, f.controller.signal))?.deny).toBeTruthy()
+  const cancelled = new AbortController()
+  cancelled.abort()
+  expect((await executionWebFetch(f.engine, page, cancelled.signal))?.deny).toContain('cancelled')
+  expect(calls).toBe(0)
+  // Cancel while the model is reading the page.
+  f.engine.http.fetch = async url => {
+    if (url === ollama) f.controller.abort()
+    return { ...ok.value, text: JSON.stringify(url === ollama ? { content: [{ type: 'text', text: 'late' }] } : { content: 'page' }) }
+  }
+  expect((await executionWebFetch(f.engine, page, f.controller.signal))?.deny).toContain('cancelled')
+  await f.finish(f.id)
+  const native = fixture('subagent')
+  expect(await executionWebFetch(native.engine, page, native.controller.signal)).toBeUndefined()
+})
+
+test('a step still running from another chat never lends its route to this chat', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }], max_tokens: 64 }
+  for (const enabled of [false, true]) {
+    const f = fixture()
+    const other = f.id + '-other'
+    const agentId = f.id + '-worker'
+    f.stored.set(`preferences:${other}`, { version: 1, value: { ...f.preferences, enabled } })
+    f.stored.set(`preferences:${other}:endpoint`, 'http://other:11434')
+    await f.step(agentId, 'claude-native', async () => {
+      await f.step(f.id, 'claude-native', async model => {
+        await f.send(model)
+        f.setSessionId(other)
+        const urls: string[] = []
+        f.engine.http.fetch = async url => {
+          urls.push(url)
+          return { ...ok.value, text: JSON.stringify(url === ollama ? { content: [{ type: 'text', text: 'green' }] } : { content: 'page' }) }
+        }
+        // Either chat could have sent these, so neither route is safe.
+        expect((await executionWebFetch(f.engine, page, f.controller.signal))?.deny).toContain('cancelled')
+        expect((await f.send('claude-native', check)).deny).toContain('cancelled')
+        expect(urls).toEqual([])
+        expect(f.sent).toHaveLength(1)
+        // A worker is known by its ID and keeps its own route.
+        expect((await executionWebFetch(f.engine, { ...page, agentId }, f.controller.signal))?.result).toBeDefined()
+      })
+    }, agentId)
+    await f.finish(agentId, agentId)
+  }
+})
+
 const webSearch = { type: 'web_search_20250305', name: 'web_search', max_uses: 8 }
 const query = { messages: [{ role: 'user', content: 'search' }], tools: [webSearch], stream: true }
+
+test('a Claude step still running from another chat cannot carry this Full chat’s requests to Claude', async () => {
+  for (const mode of ['off', 'subagent'] as const) {
+    const f = fixture(mode === 'off' ? 'full' : mode)
+    if (mode === 'off') f.preferences.enabled = false
+    const other = f.id + '-other'
+    f.stored.set(`preferences:${other}`, { version: 1, value: { ...f.preferences, enabled: true, mode: 'full' } })
+    f.stored.set(`preferences:${other}:endpoint`, 'http://127.0.0.1:11434')
+    await f.step(f.id, 'claude-native', async model => {
+      f.setSessionId(other)
+      const messages = [{ role: 'user', content: 'private to the Full chat' }]
+      for (const body of [{ messages }, { messages, max_tokens: 64 }, { ...query, messages },
+        { messages, stream: true, output_config: { format: { type: 'json_schema' } } }]) {
+        expect((await f.send('claude-haiku', body)).deny).toContain('cancelled')
+      }
+      const count = f.request(model, undefined, { messages })
+      expect((await f.fetch({ ...count, url: native + '/count_tokens' })).deny).toBeTruthy()
+      expect(f.sent).toEqual([])
+      // The old step's own request has its tools and keeps its route.
+      expect(await f.send(model)).toBe(ok)
+      expect(f.sent.map(request => request.url)).toEqual([native])
+    })
+  }
+})
+
+test('a check without an ID uses the running Full subagents’ server, never a newer one', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }], max_tokens: 64 }
+  const other = 'http://other:11434'
+  for (const enabled of [true, false]) {
+    const f = fixture('full', true)
+    const start = async (name: string, model: string, endpoint = 'http://127.0.0.1:11434') => {
+      f.preferences.model = model
+      f.stored.set(`preferences:${f.id}:endpoint`, endpoint)
+      await f.spawn(f.id + name, { background: true })
+    }
+    await start('-first', 'local-model')
+    f.preferences.enabled = enabled
+    // The chat has moved to another model and server, with no turn running.
+    f.preferences.model = 'newer-model'
+    f.stored.set(`preferences:${f.id}:endpoint`, other)
+    expect(await f.send('claude-native', check)).toBe(ok)
+    expect(f.sent.map(request => [request.url, bodyOf(request).model])).toEqual([[ollama, 'local-model']])
+    // Prefer the local model when a cloud one shares its server.
+    f.preferences.enabled = true
+    await start('-second', 'hosted:cloud')
+    f.preferences.enabled = enabled
+    expect(await f.send('claude-native', check)).toBe(ok)
+    expect(bodyOf(f.sent[1]).model).toBe('local-model')
+    // Never guess between servers.
+    f.preferences.enabled = true
+    await start('-third', 'local-model', other)
+    f.preferences.enabled = enabled
+    expect((await f.send('claude-native', check)).deny).toBeTruthy()
+    expect(f.sent).toHaveLength(2)
+    for (const name of ['-first', '-second', '-third']) await f.finish(f.id + name, f.id + name)
+  }
+})
+
+test('checks for a Full subagent stay on Ollama after the chat leaves Full', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }], max_tokens: 64 }
+  for (const mode of ['off', 'subagent'] as const) {
+    const f = fixture('full', true)
+    const agentId = f.id + '-worker'
+    await f.spawn(agentId, { background: true })
+    await f.step(agentId, 'claude-native', async model => { await f.send(model, undefined, agentId) }, agentId)
+    if (mode === 'off') f.preferences.enabled = false
+    else f.preferences.mode = mode
+    // Between turns, then while the chat's own Claude turn is running.
+    expect(await f.send('claude-native', check)).toBe(ok)
+    await f.step(f.id, 'claude-native', async model => {
+      expect(await f.send(model)).toBe(ok)
+      expect(await f.send('claude-native', check)).toBe(ok)
+    })
+    expect(f.sent.map(request => request.url)).toEqual([ollama, ollama, native, ollama])
+    await f.finish(agentId, agentId)
+    await f.finish(f.id)
+    expect(await f.send('claude-native', check)).toBe(ok)
+    expect(f.sent.at(-1)?.url).toBe(native)
+  }
+})
 
 test('WebSearch uses the requesting turn’s Ollama model and connection only until completion', async () => {
   const f = fixture('full', true)
@@ -545,7 +881,7 @@ test('native web search omits empty domain lists and preserves real restrictions
     { domains: { allowed_domains: ['ollama.com'], blocked_domains: [] }, expected: { allowed_domains: ['ollama.com'] } },
     { domains: { allowed_domains: [], blocked_domains: ['example.com'] }, expected: { blocked_domains: ['example.com'] } },
   ]) {
-    const f = fixture()
+    const f = fixture('subagent')
     const tool = { type: 'web_search_20250305', name: 'web_search', ...domains }
     const body = { model: 'claude-haiku', tools: [tool], messages: [{ role: 'user', content: 'search' }] }
     const request = f.request(body.model, undefined, body)
@@ -995,12 +1331,12 @@ test('concurrent and same-step retries cannot replay a stream or consume the nex
   await f.step(f.id, 'claude-original', async model => {
     const request = f.request(model)
     const side = (headers: Record<string, string>) => f.fetch({ ...request, init: { ...request.init, headers } })
-    await side({ 'x-claude-1p-request-class': 'followup-generation' })
+    expect(await side({ 'x-claude-1p-request-class': 'followup-generation' })).toMatchObject({ value: { isStreaming: true } })
     const results = await Promise.all([f.send(model), f.send(model)])
     expect(results.filter(r => r.deny)).toHaveLength(1)
     expect((await f.send(model)).deny).toContain('cannot be replayed')
-    await side({ 'anthropic-beta': 'auto-mode-classifier-2026' })
-    expect(f.sent.map(input => input.url)).toEqual([native, ollama, native])
+    expect(await side({ 'anthropic-beta': 'auto-mode-classifier-2026' })).toMatchObject({ value: { isStreaming: true } })
+    expect(f.sent.map(input => input.url)).toEqual([ollama, ollama, ollama])
   })
   await f.run({ index: 1, model: 'claude-original' })
   expect(f.sent[3]?.url).toBe(ollama)
@@ -1075,6 +1411,7 @@ test('unreadable chat settings stop inference and compaction without guessing th
   const f = fixture()
   const key = `preferences:${f.id}`
   f.stored.set(key, { version: 2, value: { enabled: true } })
+  expect((await f.send('claude-haiku')).deny).toContain('settings')
   const worker = `${f.id}-worker`
   for (const agentId of [undefined, worker]) {
     const turnId = agentId ?? f.id

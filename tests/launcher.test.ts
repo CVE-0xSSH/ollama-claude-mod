@@ -15,6 +15,7 @@ for (const [name, host, provider] of [
     on('command.register', (_, e, next) => { effects.push(e.name); return next(e) })
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     on('command.run', { command: 'ollama' }, () => ({ text: 'host command handler' }))
+    on('env.set', (_, e) => { effects.push(e.name); return { value: {} } })
     let context: readonly string[] | undefined
     on('prompt.submit', (_, e) => { context = e.context; return { text: e.text } })
     on('http.fetch', (_, e) => {

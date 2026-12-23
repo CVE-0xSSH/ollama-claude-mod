@@ -67,8 +67,8 @@ export function modelOptions(models: Choice[], selected?: string, showVersions =
   const options = []
   for (const row of rows) {
     const name = pickerName(row)
-    // Keep dated cloud releases searchable. The default list only needs
-    // them when selected or when there is no rolling tag for this model.
+    // The short list only needs dated cloud releases when selected or when
+    // there is no rolling tag for this model.
     if (!showVersions && row.isCloud && row.name !== selected) {
       const dated = /^(.+):(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.exec(name)
       if (dated && cloud.has(dated[1]!)) continue
@@ -76,7 +76,7 @@ export function modelOptions(models: Choice[], selected?: string, showVersions =
     const source = row.isCloud ? ' Cloud' : cloud.has(name) ? ' Local' : ''
     options.push({ value: row.name, label: displayName(name) + source })
   }
-  return { options, hiddenVersions: options.length < rows.length }
+  return options
 }
 
 // A local daemon may list only names. The hosted catalog also supplies

@@ -23,7 +23,6 @@ type UIActions = {
 const settingsButtonColumns = 3.75
 const chevronSize = 14
 const selectLimit = 64
-const searchModels = ':search'
 
 const effortLabels: Record<Thinking, string> = {
   off: 'Off', on: 'On', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra', max: 'Max',
@@ -98,20 +97,20 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const settingsName = state.settingsOpen ? 'Close Ollama settings' : 'Open Ollama settings'
   const menuKey = state.openMenu?.key
   const advanced = menuKey === 'advanced'
-  const openRow = (menuKey === 'model' || isTerminal && (menuKey === 'compact-mode' || menuKey === 'effort')) ? menuKey : undefined
+  const openRow = isTerminal && (menuKey === 'model' || menuKey === 'compact-mode' || menuKey === 'effort') ? menuKey : undefined
   const stackedFields = e.props.bodyColumns < 52
   const settingsGap = isDesktop ? 'sm' : isTerminal ? 0 : 0.5
-  const field = (label: string, control: (inlineLabel?: string) => RenderElement, expanded = false) => {
+  const field = (label: string, control: (inlineLabel?: string) => RenderElement) => {
     if (!isDesktop) return control(label)
     return <Box key={label} flexDirection={stackedFields ? 'column' : 'row'}
-      alignItems={stackedFields || expanded ? 'flex-start' : 'center'} columnGap="md" rowGap="xs">
+      alignItems={stackedFields ? 'flex-start' : 'center'} columnGap="md" rowGap="xs">
       <Box width={stackedFields ? undefined : 15} flexShrink={0}><Text dimColor>{label}</Text></Box>
       <Box flexDirection="column" alignItems="flex-start" width={stackedFields ? '100%' : undefined} minWidth={0} flexShrink={1}>
         {control()}
       </Box>
     </Box>
   }
-  const picker = (menu: Menu) => isTerminal || menu.searchable
+  const picker = (menu: Menu) => isTerminal
     ? pickerMenu($, e, state.openMenu, menu, actions.setOpenMenu)
     : <Select key={menu.key} label={menu.label} value={menu.value} options={menu.options} onSelect={menu.onSelect} />
   const disclosure = (key: string, label: string, subject: string, expanded: boolean, onPress: () => Promise<void>) => {
@@ -135,31 +134,28 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
   const native = mode === 'subagent'
   const modelId = !preferences.enabled ? '' : native ? await $.session.model().catch(() => '') : model
   const summary = preferences.enabled ? displayName(native && modelId === 'default' ? '' : modelId) : ''
-  const showModels = isTerminal ? actions.showTerminalModels : () => actions.setOpenMenu(openRow === 'model' ? null : { key: 'model' })
+  const showModels = isTerminal ? actions.showTerminalModels : actions.toggleSettings
   const subagents = state.workers && subagentLabel(state.workers.map(worker => worker.model), native ? '' : modelId)
   const notice = state.notice || (preferences.enabled || state.settingsOpen ? state.connectionIssue : undefined)
   const warning = state.routingWarning
   function modelControl(label?: string) {
     const value = modelForMode(preferences, 'full')
-    const searchable = !isDesktop || openRow === 'model'
     const rows = isTerminal && openRow !== 'model' && selected?.name === value ? [selected] : state.models
-    const { options, hiddenVersions } = modelOptions(rows, value, searchable && (isDesktop || !!state.openMenu?.query?.trim()))
+    let options = modelOptions(rows, value, !isTerminal || !!state.openMenu?.query?.trim())
     const current = options.find(one => one.value === value)
     // Desktop rejects the entire bar if a Select has more than 64 options.
+    // Drop dated releases first. /ollama model NAME still selects any model.
     const limit = selectLimit - (current ? 0 : 1)
-    const overflow = !searchable && (options.length > limit || hiddenVersions)
-    if (overflow) {
-      options.splice(limit - 1)
-      if (current && !options.includes(current)) options[options.length - 1] = current
+    if (!isTerminal && options.length > limit) {
+      options = modelOptions(rows, value, false).slice(0, limit)
+      if (current && !options.some(one => one.value === value)) options[limit - 1] = current
     }
     if (!value) options.unshift({ value: '', label: 'Choose model' })
     else if (!current) {
       const checked = window?.model === value || state.connectionIssue || state.models.length
       options.unshift({ value, label: checked ? `${value} (unavailable)` : value })
     }
-    if (overflow) options.push({ value: searchModels, label: 'Search all models…' })
-    return picker({ key: 'model', label, value, options, searchable, hideTrigger: !state.settingsOpen,
-      onSelect: value => overflow && value === searchModels ? actions.setOpenMenu({ key: 'model' }) : actions.setModel(value) })
+    return picker({ key: 'model', label, value, options, searchable: true, onSelect: actions.setModel })
   }
   const mainEffort = native ? undefined : currentEffort
   const summaryEffort = mainEffort === 'on' || mainEffort === 'off'
@@ -197,10 +193,9 @@ export async function renderUI($: EngineInterface, e: RenderInput<'AbovePrompt'>
         <Text key="held-off" color="warning">{HELD_OFF}</Text>
       ) : null}
       {notice ? <Text key="notice">{notice}</Text> : null}
-      {!state.settingsOpen && openRow === 'model' ? modelControl() : null}
       {state.settingsOpen ? (
         <Box key="settings-panel" flexDirection="column" paddingTop={isDesktop ? 'md' : undefined} rowGap={settingsGap}>
-          {!openRow || openRow === 'model' ? field(mode === 'full' ? 'Model' : 'Model (Full)', modelControl, openRow === 'model') : null}
+          {!openRow || openRow === 'model' ? field(mode === 'full' ? 'Model' : 'Model (Full)', modelControl) : null}
           {efforts.length > 0 && (!openRow || openRow === 'effort') ? field('Effort', label => picker({ key: 'effort', label, value: currentEffort ?? '',
             options: efforts.map(value => ({ value, label: effortLabels[value] })),
             onSelect: value => actions.setEffort(value === selected?.defaultEffort ? undefined : value as Thinking) })) : null}
