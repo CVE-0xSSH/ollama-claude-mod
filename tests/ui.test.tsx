@@ -32,6 +32,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
   let connectionRead: (() => Promise<unknown>) | undefined
   let viewWrite: (() => Promise<unknown>) | undefined
   let failedStoreKey = ''
+  let failedStateKey = ''
   const values = new Map<string, unknown>([['preferences:ui-test', { version: 1, value: state.preferences }], ['connection-v1', state.endpoint]])
   const writes: string[] = []
   const reads: string[] = []
@@ -55,6 +56,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     return e.key === 'view' ? { value: { value: { shape: 'view-v2', value: state }, version: result.value?.version ?? 0 } } : result
   })
   on('state.set', async (_, e, next) => {
+    if (e.key === failedStateKey) return { deny: 'Cannot save state' }
     const result = await next(e)
     if (e.key === 'view' && result.value?.isSet) state = structuredClone(e.value.value)
     if (e.key === 'view') await viewWrite?.()
@@ -80,6 +82,7 @@ function setup(on: On, initialState = initial, entrypoint?: string) {
     state: () => state,
     resetState: () => { state = { ...state, models: [], endpoint: '' } },
     failStore: (key: string) => { failedStoreKey = key },
+    failState: (key: string) => { failedStateKey = key },
   }
 }
 
@@ -194,6 +197,24 @@ test('Full respects an existing classifier setting and a host that refuses to ch
   await command($, 'off')
   expect(writes).toBe(1)
 })
+
+for (const failed of ['full', 'off'] as const) {
+  test(`a classifier setting left by Full is cleared even if recording it fails while switching to ${failed}`, async ($, on) => {
+    const f = setup(on)
+    on('env.set', (_, e) => { f.env[e.name] = e.value; return { value: {} } })
+    await command($, 'off')
+    if (failed === 'off') await command($, 'full')
+    f.failState('privacy')
+    await command($, failed)
+    f.failState('')
+    await command($, 'off')
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined()
+    await command($, 'full')
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBe('0')
+    await command($, 'off')
+    expect(f.env.CLAUDE_CODE_AUTO_MODE_SERVER).toBeUndefined()
+  })
+}
 
 for (const change of ['session', 'mode'] as const) {
   test(`a slow startup cannot apply Full’s classifier setting after a newer ${change} turns it off`, async ($, on) => {
