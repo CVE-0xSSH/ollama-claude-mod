@@ -101,6 +101,7 @@ export async function prepareRequest(
   const named = supportedEffort && !['on', 'off'].includes(supportedEffort) ? supportedEffort : undefined
   // Ollama gives an explicit thinking switch precedence over named effort.
   // Clear Claude's switch in this copy; the original remains intact for native requests.
+  // toOllamaBody adds the switch back for on and off.
   const request = {
     ...body,
     // Keep Anthropic account and device IDs, diagnostics and alternative

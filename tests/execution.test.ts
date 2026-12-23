@@ -760,6 +760,53 @@ test('a step still running from another chat never lends its route to this chat'
 const webSearch = { type: 'web_search_20250305', name: 'web_search', max_uses: 8 }
 const query = { messages: [{ role: 'user', content: 'search' }], tools: [webSearch], stream: true }
 
+test('a Claude step still running from another chat cannot carry this Full chat’s requests to Claude', async () => {
+  for (const mode of ['off', 'subagent'] as const) {
+    const f = fixture(mode === 'off' ? 'full' : mode)
+    if (mode === 'off') f.preferences.enabled = false
+    const other = f.id + '-other'
+    f.stored.set(`preferences:${other}`, { version: 1, value: { ...f.preferences, enabled: true, mode: 'full' } })
+    f.stored.set(`preferences:${other}:endpoint`, 'http://127.0.0.1:11434')
+    await f.step(f.id, 'claude-native', async model => {
+      f.setSessionId(other)
+      const messages = [{ role: 'user', content: 'private to the Full chat' }]
+      for (const body of [{ messages }, { messages, max_tokens: 64 }, { ...query, messages },
+        { messages, stream: true, output_config: { format: { type: 'json_schema' } } }]) {
+        expect((await f.send('claude-haiku', body)).deny).toContain('cancelled')
+      }
+      const count = f.request(model, undefined, { messages })
+      expect((await f.fetch({ ...count, url: native + '/count_tokens' })).deny).toBeTruthy()
+      expect(f.sent).toEqual([])
+      // The old step's own request has its tools and keeps its route.
+      expect(await f.send(model)).toBe(ok)
+      expect(f.sent.map(request => request.url)).toEqual([native])
+    })
+  }
+})
+
+test('checks for a Full subagent stay on Ollama after the chat leaves Full', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }], max_tokens: 64 }
+  for (const mode of ['off', 'subagent'] as const) {
+    const f = fixture('full', true)
+    const agentId = f.id + '-worker'
+    await f.spawn(agentId, { background: true })
+    await f.step(agentId, 'claude-native', async model => { await f.send(model, undefined, agentId) }, agentId)
+    if (mode === 'off') f.preferences.enabled = false
+    else f.preferences.mode = mode
+    // Between turns, then while the chat's own Claude turn is running.
+    expect(await f.send('claude-native', check)).toBe(ok)
+    await f.step(f.id, 'claude-native', async model => {
+      expect(await f.send(model)).toBe(ok)
+      expect(await f.send('claude-native', check)).toBe(ok)
+    })
+    expect(f.sent.map(request => request.url)).toEqual([ollama, ollama, native, ollama])
+    await f.finish(agentId, agentId)
+    await f.finish(f.id)
+    expect(await f.send('claude-native', check)).toBe(ok)
+    expect(f.sent.at(-1)?.url).toBe(native)
+  }
+})
+
 test('WebSearch uses the requesting turn’s Ollama model and connection only until completion', async () => {
   const f = fixture('full', true)
   await f.run()

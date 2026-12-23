@@ -498,12 +498,18 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const idle = !run ? await backgroundRoute($, loop).catch(() => undefined) : undefined
   const mode = run?.mode ?? idle?.mode
   if (!mode) return { deny: UNKNOWN_ROUTE }
+  const foreign = !!run && !compacting && fromAnotherChat(run, await $.session.id())
   // Token counts and opaque bodies can also carry the entire conversation.
-  if (path[1] || typeof e.init?.body !== 'string') return mode === 'full' ? { deny: BLOCKED } : next(e)
+  if (path[1] || typeof e.init?.body !== 'string') return mode === 'full' || foreign ? { deny: BLOCKED } : next(e)
+  // Auto mode's check for a subagent carries no ID. After the chat leaves
+  // Full, it looks like the chat's own until the last Full subagent finishes.
+  const owner = run?.sessionId ?? idle?.owner
+  const worker = mode !== 'full' && loop === MAIN && !compacting
+    ? [...agents.values()].findLast(agent => agent.mode === 'full' && agent.sessionId === owner) : undefined
   const passthrough = mode === 'off' && (run ? !run.previousWorker && !run.ollamaThread
     : !idle?.ollamaThread && !idle?.workers?.length && !!loop)
   // The wire model can differ from the step, especially during compaction.
-  const body = messageBody(e.init.body, passthrough)
+  const body = (foreign || worker) && messageBody(e.init.body) || messageBody(e.init.body, passthrough)
   if (!body) {
     if (run?.failure) return { deny: run.failure }
     return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : { deny: CHOOSE_NATIVE }
@@ -541,15 +547,19 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     run = idle?.turn
     if (run?.retired || next.signal.aborted) return { deny: 'Request cancelled.' }
   }
-  // Even in Off, a later switch to Full needs the main thread's system
-  // prompt and tools. Keep side requests and workers out of that template.
-  if (!search && passthrough && (!run || run.worker || compacting || !body.thread)) return nativeRequest(body, changed)
 
   const beta = headers['anthropic-beta'] ?? ''
   const kind = headers['x-claude-1p-request-class']
   const serverOnly = !body.thread && tools.length > 0 && tools.every(tool => tool.input_schema === undefined)
   const side = beta.includes('auto-mode-classifier') || beta.includes('claude-code-side-query') ||
     headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' || serverOnly
+  const bare = !compacting && !tools.length && !body.thread
+  if (foreign && (side || bare)) return { deny: 'Request cancelled.' }
+  if (worker && bare && !body.stream && body.messages) return sendBackground($, body, next, worker)
+
+  // Even in Off, a later switch to Full needs the main thread's system
+  // prompt and tools. Keep side requests and workers out of that template.
+  if (!search && passthrough && (!run || run.worker || compacting || !body.thread)) return nativeRequest(body, changed)
 
   if (!run && !idle?.turn) {
     if (agent && (!idle || idle.workers?.some(w => w.agentId === agent))) {
@@ -570,7 +580,7 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
 
   // WebFetch can ask a different model a bare question inside a step.
   // The billing header is optional and says nothing about request ownership.
-  if (!compacting && !tools.length && !body.thread) {
+  if (bare) {
     // Auto mode checks a tool as soon as its call arrives, while the rest of
     // the reply streams. A background agent's check can also land here.
     if (mode === 'full' && run.request && !body.stream && JSON.stringify(body.messages) !== JSON.stringify(run.sent)) {
