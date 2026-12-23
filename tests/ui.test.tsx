@@ -192,6 +192,32 @@ test('Full respects an existing classifier setting and a host that refuses to ch
   expect(writes).toBe(1)
 })
 
+test('a failed native request or WebFetch keeps its own error', {
+  plugins: [{
+    name: 'native-client',
+    register(on) {
+      on('command.run', { command: 'probe' }, async ($, e) => {
+        try {
+          if (e.args === 'http.fetch') await $.http.fetch('https://example.org')
+          else return { text: JSON.stringify(await $.tool.call({ tool: 'WebFetch', url: 'https://example.org', prompt: 'Read' })) }
+          return {}
+        } catch (error) { return { text: String(error) } }
+      })
+    },
+  }],
+}, async ($, on) => {
+  const f = setup(on)
+  on('tool.run', { tool: 'WebFetch' }, () => { throw new Error('page unavailable') })
+  await command($, 'off')
+  // The host skips a hook that throws, then has nothing left to answer.
+  f.http(() => { throw new Error('connection reset') })
+  for (const event of ['http.fetch', 'tool.run']) {
+    const { text } = await command($, event, 'probe')
+    expect(text).toContain('no implementation for')
+    expect(text).not.toContain('Could not verify')
+  }
+})
+
 test('a named model starts Full from Off or Subagents, including the current model', async ($, on) => {
   const f = setup(on)
   for (const args of ['off extra', 'full extra', 'subagent extra', 'never', 'status']) {

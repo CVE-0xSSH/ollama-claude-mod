@@ -279,13 +279,14 @@ export const register: Register = on => {
   })
   on('turn.complete', async ($, e, next) => await isLaunched($) ? next(e) : executionComplete($, e, next))
   on('session.compact', async ($, e, next) => await isLaunched($) ? next(e) : executionCompact($, e, next))
-  // The host skips a failed hook unless the registration catches it.
+  // The host skips a failed hook unless the registration catches it. Once a
+  // request has gone out, next repeats its outcome without sending it again.
   on('tool.run', { tool: 'WebFetch' }, async ($, e, next) => {
     if (await isLaunched($)) return next(e)
     return await executionWebFetch($, e, next.signal) ?? next(e)
-  }).catch(() => ({ deny: 'Could not verify the Ollama route for WebFetch.' }))
+  }).catch((_, e, next) => next.called ? next(e) : { deny: 'Could not verify the Ollama route for WebFetch.' })
   on('http.fetch', async ($, e, next) => await isLaunched($) ? next(e) : executionFetch($, e, next))
-    .catch(() => ({ deny: 'Could not verify the Ollama route for this request.' }))
+    .catch((_, e, next) => next.called ? next(e) : { deny: 'Could not verify the Ollama route for this request.' })
 
   on('ui.render', { component: 'Welcome' }, async ($, e, next) => {
     if (!e.props.isLive || e.props.agent || await isLaunched($)) return next(e)
