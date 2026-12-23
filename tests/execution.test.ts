@@ -784,6 +784,39 @@ test('a Claude step still running from another chat cannot carry this Full chatâ
   }
 })
 
+test('a check without an ID uses the running Full subagentsâ€™ server, never a newer one', async () => {
+  const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }], max_tokens: 64 }
+  const other = 'http://other:11434'
+  for (const enabled of [true, false]) {
+    const f = fixture('full', true)
+    const start = async (name: string, model: string, endpoint = 'http://127.0.0.1:11434') => {
+      f.preferences.model = model
+      f.stored.set(`preferences:${f.id}:endpoint`, endpoint)
+      await f.spawn(f.id + name, { background: true })
+    }
+    await start('-first', 'local-model')
+    f.preferences.enabled = enabled
+    // The chat has moved to another model and server, with no turn running.
+    f.preferences.model = 'newer-model'
+    f.stored.set(`preferences:${f.id}:endpoint`, other)
+    expect(await f.send('claude-native', check)).toBe(ok)
+    expect(f.sent.map(request => [request.url, bodyOf(request).model])).toEqual([[ollama, 'local-model']])
+    // Prefer the local model when a cloud one shares its server.
+    f.preferences.enabled = true
+    await start('-second', 'hosted:cloud')
+    f.preferences.enabled = enabled
+    expect(await f.send('claude-native', check)).toBe(ok)
+    expect(bodyOf(f.sent[1]).model).toBe('local-model')
+    // Never guess between servers.
+    f.preferences.enabled = true
+    await start('-third', 'local-model', other)
+    f.preferences.enabled = enabled
+    expect((await f.send('claude-native', check)).deny).toBeTruthy()
+    expect(f.sent).toHaveLength(2)
+    for (const name of ['-first', '-second', '-third']) await f.finish(f.id + name, f.id + name)
+  }
+})
+
 test('checks for a Full subagent stay on Ollama after the chat leaves Full', async () => {
   const check = { system: 'classifier policy', messages: [{ role: 'user', content: 'check' }], max_tokens: 64 }
   for (const mode of ['off', 'subagent'] as const) {

@@ -7,6 +7,7 @@ import type { Connection } from './ollama'
 import { matchingReply, toOllamaBody, toolResultsMatch, withoutUnsignedThinking } from './route'
 import { captureWindow, releaseWindow } from './window'
 import { allowNativeModel, isClaudeModel } from './models'
+import { isCloudModel } from './catalog'
 import { redactResponseBody } from './diagnostics'
 import { webFetch, type WebFetchInput } from './webfetch'
 
@@ -501,15 +502,15 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
   const foreign = !!run && !compacting && fromAnotherChat(run, await $.session.id())
   // Token counts and opaque bodies can also carry the entire conversation.
   if (path[1] || typeof e.init?.body !== 'string') return mode === 'full' || foreign ? { deny: BLOCKED } : next(e)
-  // Auto mode's check for a subagent carries no ID. After the chat leaves
-  // Full, it looks like the chat's own until the last Full subagent finishes.
+  // Auto mode's check for a subagent carries no ID. Unless a Full main turn is
+  // running, it can belong to any Full subagent that hasn't finished.
   const owner = run?.sessionId ?? idle?.owner
-  const worker = mode !== 'full' && loop === MAIN && !compacting
-    ? [...agents.values()].findLast(agent => agent.mode === 'full' && agent.sessionId === owner) : undefined
+  const workers = loop === MAIN && !compacting && (mode !== 'full' || !run && !idle?.turn)
+    ? [...agents.values()].filter(one => one.mode === 'full' && one.sessionId === owner) : []
   const passthrough = mode === 'off' && (run ? !run.previousWorker && !run.ollamaThread
     : !idle?.ollamaThread && !idle?.workers?.length && !!loop)
   // The wire model can differ from the step, especially during compaction.
-  const body = (foreign || worker) && messageBody(e.init.body) || messageBody(e.init.body, passthrough)
+  const body = (foreign || workers.length) && messageBody(e.init.body) || messageBody(e.init.body, passthrough)
   if (!body) {
     if (run?.failure) return { deny: run.failure }
     return run?.model ? fail($, run, 'preparation', 'The request body is invalid.') : { deny: CHOOSE_NATIVE }
@@ -555,7 +556,11 @@ export async function executionFetch($: EngineInterface, e: Fetch[1], next: Fetc
     headers['x-claude-code-request-class'] === 'auxiliary' || kind === 'followup-generation' || kind === 'summary-extraction' || serverOnly
   const bare = !compacting && !tools.length && !body.thread
   if (foreign && (side || bare)) return { deny: 'Request cancelled.' }
-  if (worker && bare && !body.stream && body.messages) return sendBackground($, body, next, worker)
+  if (workers.length && bare && !body.stream && body.messages) {
+    // Never guess between servers, or send a local model's work to the cloud.
+    if (new Set(workers.map(one => one.connection?.base)).size > 1) return { deny: BLOCKED }
+    return sendBackground($, body, next, workers.findLast(one => !isCloudModel(one.model)) ?? workers.at(-1))
+  }
 
   // Even in Off, a later switch to Full needs the main thread's system
   // prompt and tools. Keep side requests and workers out of that template.
