@@ -7,7 +7,6 @@ export type Menu = {
   value: string
   options: { value: string; label: string }[]
   searchable?: boolean
-  hideTrigger?: boolean
   onSelect: (value: string) => Promise<void>
 }
 
@@ -32,13 +31,11 @@ export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt' | 'P
   const isOpen = open?.key === key
   const query = isOpen ? open.query ?? '' : ''
   const options = isOpen && query.trim() ? menu.options.filter(one => matches(one, query)) : menu.options
-  const rowGap = menu.searchable && e.surface === 'desktop' ? 1 : 0
-  const rowHeight = 1 + rowGap
   // Ordinary catalogs stay mounted. For large catalogs, spacers preserve the
   // full scroll height while the host moves through a bounded set of buttons.
   const virtual = isOpen && menu.searchable && options.length > 128
-  const viewport = Math.ceil((e.props.scroll?.bodyRows || (e.component === 'AbovePrompt' ? e.props.maxRows : 12)) / rowHeight)
-  const offset = Math.floor((e.props.scroll?.offset ?? 0) / rowHeight)
+  const viewport = Math.ceil(e.props.scroll?.bodyRows || (e.component === 'AbovePrompt' ? e.props.maxRows : 12))
+  const offset = Math.floor(e.props.scroll?.offset ?? 0)
   const overscan = 16
   const first = virtual ? Math.max(0, Math.min(offset - overscan, options.length - viewport - overscan)) : 0
   const end = virtual ? Math.min(options.length, first + viewport + 2 * overscan) : options.length
@@ -52,11 +49,11 @@ export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt' | 'P
   return (
     <Box key={`${key}-menu`} flexDirection="column" alignItems="flex-start">
       {e.component === 'Pane' ? <Text weight="bold">{label}  <Text dimColor>↑↓ move · Enter select · Esc cancel</Text></Text> :
-        menu.hideTrigger ? null : <Button key={key} plain={e.surface === 'desktop' ? undefined : true} label={`${title}${isOpen ? ' ▴' : ' ▾'}`}
+        <Button key={key} plain label={`${title}${isOpen ? ' ▴' : ' ▾'}`}
           onPress={() => setOpen(isOpen ? null : { key })} />}
       {isOpen ? (
-        <Box key={`${key}-list`} flexDirection="column" flexShrink={0} paddingX={1} paddingTop={rowGap} rowGap={rowGap}>
-          {menu.searchable ? <Input key={`${key}-search`} placeholder="Search models and versions" value={query} autoFocus submitLabel={e.surface === 'terminal' ? '' : undefined}
+        <Box key={`${key}-list`} flexDirection="column" flexShrink={0} paddingX={1}>
+          {menu.searchable ? <Input key={`${key}-search`} placeholder="Search models and versions" value={query} autoFocus submitLabel=""
             onInput={query => setOpen({ key, query })}
             onSubmit={text => {
               const found = menu.options.filter(one => matches(one, text))
@@ -65,11 +62,11 @@ export function pickerMenu($: EngineInterface, e: RenderInput<'AbovePrompt' | 'P
             }} /> : null}
           {options.length === 0 ? <Text dimColor>No models found</Text> : virtual ? (
             <Box key={`${key}-results`} flexDirection="column" alignItems="flex-start" flexShrink={0}>
-              {first > 0 ? <Box key="before" height={first * rowHeight} flexShrink={0} /> : null}
+              {first > 0 ? <Box key="before" height={first} flexShrink={0} /> : null}
               {options.slice(first, end).map(one => (
-                <Box key={`row-${one.value}`} height={rowHeight} flexShrink={0}>{button(one)}</Box>
+                <Box key={`row-${one.value}`} height={1} flexShrink={0}>{button(one)}</Box>
               ))}
-              {end < options.length ? <Box key="after" height={(options.length - end) * rowHeight} flexShrink={0} /> : null}
+              {end < options.length ? <Box key="after" height={options.length - end} flexShrink={0} /> : null}
             </Box>
           ) : options.map(button)}
         </Box>

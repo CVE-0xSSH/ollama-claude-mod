@@ -504,27 +504,23 @@ test('Desktop /ollama model shows the native select alongside effort and Advance
   await ui.unmount()
 })
 
-test('clicking the Desktop model opens an inline picker that closes on selection, another click or leaving Full', async ($, on) => {
+test('clicking the Desktop model opens settings with a native select and no search', async ($, on) => {
   const f = setup(on, initial, 'claude-desktop')
-  f.http(() => reply({ capabilities: ['tools'], models: [{ name: 'first' }, { name: 'second' }] }))
+  f.http((_, e) => reply({ capabilities: ['tools'], models: e.url === initial.endpoint + '/api/tags'
+    ? ['first', 'second', 'flash:cloud', 'flash:1017-cloud'].map(name => ({ name })) : [] }))
   const bar = await mount($)
-  const toggle = () => bar.press({ key: 'summary-status' })
-  await toggle()
+  await bar.press({ key: 'summary-status' })
   await f.clock.settle()
+  const model = await bar.find({ key: 'model' })
+  expect(model?.type).toBe('Select')
+  expect((model?.props.options as { value: string }[]).map(row => row.value)).toEqual(['first', 'flash:1017-cloud', 'flash:cloud', 'second'])
+  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
+  await bar.press({ key: 'summary-status' })
   expect(await bar.find({ key: 'settings-panel' })).toBeUndefined()
-  expect((await bar.find({ key: 'model-option-first' }))?.props.label).toContain('✓ First')
-  await toggle()
-  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
   expect(f.writes).toEqual([])
-  await toggle()
-  await bar.press({ key: 'model-option-second' })
+  await bar.press({ key: 'summary-status' })
+  await bar.select({ key: 'model', value: 'second' })
   expect((await bar.find({ key: 'summary-status' }))?.text).toBe('Second')
-  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
-  await toggle()
-  await bar.select({ key: 'compact-mode', value: 'never' })
-  expect(await bar.find({ key: 'summary-status' })).toBeUndefined()
-  await bar.select({ key: 'compact-mode', value: 'full' })
-  expect(await bar.find({ key: 'model-search' })).toBeUndefined()
   await bar.unmount()
 })
 
@@ -957,7 +953,6 @@ test('the Desktop select fits 64 options and keeps a missing selection when the 
   const ui = await mount($)
   const options = async () => (await ui.find({ key: 'model' }))?.props.options as { label: string; value: string }[]
   expect(await options()).toHaveLength(64)
-  expect((await options()).some(row => row.value === ':search')).toBe(false)
   f.http((_, e) => reply({
     models: e.url === initial.endpoint + '/api/tags' ? [...models.slice(1), { name: 'model-64' }] : [],
   }))
@@ -966,49 +961,52 @@ test('the Desktop select fits 64 options and keeps a missing selection when the 
   await f.clock.settle()
   expect(await options()).toHaveLength(64)
   expect((await options())[0]).toEqual({ label: 'model-0 (unavailable)', value: 'model-0' })
-  expect((await options()).at(-1)?.label).toBe('Search all models…')
+  expect((await options()).at(-1)?.value).toMatch(/^model-/)
   expect(f.writes).toEqual([])
   await ui.unmount()
 })
 
-for (const surface of ['desktop', 'terminal'] as const) {
-  test(`${surface}: large catalogs render a bounded list and search can select the last model`, async ($, on) => {
-    const models = Array.from({ length: 1000 }, (_, i) => ({ ...initial.models[0]!, name: `model-${String(i).padStart(3, '0')}` }))
-    const { writes, values, http, clock } = setup(on, { ...initial, models: [], preferences: { ...initial.preferences, model: 'model-000' } })
-    http((_, e) => reply({
-      models: e.url === initial.endpoint + '/api/tags' ? models : [], capabilities: ['tools'],
-    }))
-    const ui = await mount($, surface)
-    await ui.press({ key: 'settings' })
-    await clock.settle()
-    if (surface === 'desktop') {
-      expect((await ui.find({ key: 'model' }))?.props.options).toHaveLength(64)
-      await ui.select({ key: 'model', value: ':search' })
-      expect(writes).toEqual([])
-    } else await ui.press({ key: 'model' })
-    await clock.settle()
-    const rowHeight = surface === 'desktop' ? 2 : 1
-    for (const i of [0, 510, 999]) {
-      await ui.redraw({ ...props, scroll: { bodyRows: 20, offset: i * rowHeight } })
-      const buttons = (await ui.findAll({ type: 'Button' })).filter(one => one.key?.startsWith('model-option-'))
-      expect(buttons.length).toBeLessThan(64)
-      expect(await ui.find({ key: `model-option-${models[i]!.name}` })).toBeDefined()
-    }
-    expect(await ui.find({ key: 'model-option-model-998' })).toBeDefined()
-    await ui.input({ key: 'model-search', text: 'MODEL-999', kind: 'change' })
-    expect(await ui.find({ key: 'model-option-model-999' })).toBeDefined()
-    expect(await ui.find({ key: 'model-option-model-998' })).toBeUndefined()
-    expect(writes).toEqual([])
-    await ui.input({ key: 'model-search', text: 'MODEL-999' })
-    expect(values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'model-999' })
-    if (surface === 'desktop') {
-      const control = await ui.find({ key: 'model' })
-      expect(control?.props.value).toBe('model-999')
-      expect(control?.props.options).toContainEqual({ value: 'model-999', label: 'Model 999' })
-    }
-    await ui.unmount()
-  })
-}
+test('a large terminal catalog renders a bounded list and search can select the last model', async ($, on) => {
+  const models = Array.from({ length: 1000 }, (_, i) => ({ ...initial.models[0]!, name: `model-${String(i).padStart(3, '0')}` }))
+  const { writes, values, http, clock } = setup(on, { ...initial, models: [], preferences: { ...initial.preferences, model: 'model-000' } })
+  http((_, e) => reply({
+    models: e.url === initial.endpoint + '/api/tags' ? models : [], capabilities: ['tools'],
+  }))
+  const ui = await mount($, 'terminal')
+  await ui.press({ key: 'settings' })
+  await clock.settle()
+  await ui.press({ key: 'model' })
+  await clock.settle()
+  for (const i of [0, 510, 999]) {
+    await ui.redraw({ ...props, scroll: { bodyRows: 20, offset: i } })
+    const buttons = (await ui.findAll({ type: 'Button' })).filter(one => one.key?.startsWith('model-option-'))
+    expect(buttons.length).toBeLessThan(64)
+    expect(await ui.find({ key: `model-option-${models[i]!.name}` })).toBeDefined()
+  }
+  expect(await ui.find({ key: 'model-option-model-998' })).toBeDefined()
+  await ui.input({ key: 'model-search', text: 'MODEL-999', kind: 'change' })
+  expect(await ui.find({ key: 'model-option-model-999' })).toBeDefined()
+  expect(await ui.find({ key: 'model-option-model-998' })).toBeUndefined()
+  expect(writes).toEqual([])
+  await ui.input({ key: 'model-search', text: 'MODEL-999' })
+  expect(values.get('preferences:ui-test:model')).toEqual({ version: 1, value: 'model-999' })
+  await ui.unmount()
+})
+
+test('a large Desktop catalog drops dated releases first and keeps the selected model', async ($, on) => {
+  const names = [...Array.from({ length: 70 }, (_, i) => `model-${String(i).padStart(2, '0')}`), 'flash:cloud', 'flash:1017-cloud', 'flash:1214-cloud']
+  const models = names.map(name => ({ ...initial.models[0]!, name, isCloud: name.endsWith('cloud') }))
+  setup(on, { ...initial, settingsOpen: true, models, preferences: { ...initial.preferences, model: 'model-69' } }, 'claude-desktop')
+  const ui = await mount($)
+  const model = await ui.find({ key: 'model' })
+  const values = (model?.props.options as { value: string }[]).map(row => row.value)
+  expect(values).toHaveLength(64)
+  expect(model?.props.value).toBe('model-69')
+  expect(values).toContain('model-69')
+  expect(values).toContain('flash:cloud')
+  expect(values).not.toContain('flash:1017-cloud')
+  await ui.unmount()
+})
 
 test('the context picker saves supported presets per model and restores the reported default', async ($, on) => {
   const f = setup(on)

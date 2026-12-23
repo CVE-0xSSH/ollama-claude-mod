@@ -308,7 +308,7 @@ export const register: Register = on => {
     const state = await getChat($, 'cached')
     const model = modelForMode(state.preferences, 'full')
     const query = state.pickerQuery
-    const { options } = modelOptions(state.models, model, !!query?.trim())
+    const options = modelOptions(state.models, model, !!query?.trim())
     return pickerMenu($, e, { key: 'model', query }, { key: 'model', label: 'Ollama · Full', value: model, options, searchable: true,
       onSelect: model => change($, { model }, state.owner),
     }, async openMenu => {
